@@ -1,272 +1,246 @@
 # Plasma–Magnet Control & Acquisition GUI
 
-© 2026 Paul Hiret
-Licensed under Creative Commons Attribution–NonCommercial 4.0 International (CC BY-NC 4.0)
+**© 2026 Paul Hiret**  
+Licensed under **Creative Commons Attribution–NonCommercial 4.0 International (CC BY-NC 4.0)**
+
+---
 
 ## Overview
 
-This application is a standalone graphical control and acquisition software designed for plasma experiments in magnetic fields.
+This application is a **standalone graphical control and acquisition software** designed for **plasma experiments in magnetic fields**.
 
 It provides:
 
-Control and monitoring of a 13.56 MHz RF generator and matching network
+- Control and monitoring of a **13.56 MHz RF generator and matching network**
+- Control and monitoring of a **superconducting magnet power supply (LAMP – Oxford IPS120-10)**
+- Optional magnetic field measurement using **BUMP (Arduino-based probe)**
+- **Real-time plotting**, **data logging**, and **CSV export**
+- A **safe, software-enforced workflow** adapted to laboratory constraints
 
-Control and monitoring of a superconducting magnet power supply (LAMP – Oxford IPS120-10)
+The application is written in **Python (PySide6)** and can be compiled into a **single executable** using **PyInstaller**.
 
-Optional magnetic field measurement using BUMP (Arduino-based Hall/current probe)
-
-Real-time plotting, data logging, and CSV export
-
-A safe, software-enforced workflow adapted to laboratory constraints
-
-The application is written in Python (PySide6) and can be compiled into a single executable using PyInstaller.
+---
 
 ## Features
-RF Generator (13.56 MHz)
 
-Connect / disconnect via serial (RS-232)
+### RF Generator (13.56 MHz)
+- Serial (RS-232) connection
+- RF ON / OFF
+- Power control
+- Matching modes:
+  - Manual
+  - Automatic (generator)
+  - Automatic (computer-controlled optimization)
+- Live readout:
+  - DC bias [V]
+  - RF peak voltage [V]
+  - Forward / reflected power [W]
+  - CL / CT [‰]
 
-RF ON / OFF
+---
 
-Power control
+### Magnet Control
 
-Matching modes:
-
-Manual
-
-Automatic (generator)
-
-Automatic (computer-controlled optimization)
-
-Live readout:
-
-DC bias [V]
-
-RF peak voltage [V]
-
-Forward / reflected power [W]
-
-CL / CT [‰]
-
-Magnet Control
-LAMP (Oxford IPS120-10)
-
-Full remote control via RS-232
-
-Control modes:
-
-Local & Locked
-
-Remote & Locked
-
-Local & Unlocked
-
-Remote & Unlocked
-
-Setpoint current control
-
-Sweep-rate control with quench-protection logic
-
-Polarity control
-
-Activity control:
-
-Hold
-
-Goto setpoint
-
-Goto zero
-
-Live readback:
-
-R0: demand/output current [A]
-
-R2: measured magnet current [A]
-
-Magnetic field B [T]
+#### LAMP (Oxford IPS120-10)
+- Full **remote control** via RS-232
+- Control modes:
+  - Local & Locked
+  - Remote & Locked
+  - Local & Unlocked
+  - Remote & Unlocked
+- Setpoint current control
+- Sweep-rate control with **quench-protection logic**
+- Polarity control
+- Activity control:
+  - Hold
+  - Goto setpoint
+  - Goto zero
+- Live readback:
+  - R0: demand/output current [A]
+  - R2: measured magnet current [A]
+  - Magnetic field **B [T]**
 
 Magnetic field conversion:
 
+```text
 B [T] = R0 [A] × 0.032458
+````
 
-BUMP (Arduino-based, optional)
+---
 
-Read-only magnetic field measurement
+#### BUMP (Arduino-based, optional)
 
-Uses Arduino Uno + StandardFirmata
+* Read-only magnetic field measurement
+* Arduino Uno + StandardFirmata
+* Analog input A0
+* Calibration:
 
-Analog input A0
-
-Calibration:
-
+```text
 Icoil = (V_A0 − 2.462) / 0.06365
 B = Icoil × 0.0189 + 0.0037
+```
 
-Safety Logic (Important)
+---
 
-The application enforces software-level safety rules:
+## Safety Logic (Important)
 
-Magnet Sweep Rate (LAMP)
+The application enforces **software-level safety rules**.
 
-Units: A/min
+### Magnet Sweep Rate (LAMP)
 
-Maximum allowed:
+* Units: **A/min**
+* Maximum allowed:
 
-≤ 25 A/min normally
+  * **≤ 25 A/min** normally
+  * **≤ 20 A/min** when |R2| > 10 A
+* User-requested values exceeding limits are **automatically clamped**
 
-≤ 20 A/min when |R2| > 10 A
+> **Note:** This software does not replace hardware interlocks or cryogenic safety systems.
 
-Any user-requested value exceeding limits is automatically clamped
+---
 
-This reduces the risk of magnet quench
+## User Interface Layout
 
-Note: This software does not replace hardware interlocks or cryogenic safety systems.
+* **Left panel**
 
-User Interface Layout
+  * RF generator control
+  * RF matching
+  * Recording control
+  * Live RF values
+* **Center panel**
 
-Left panel:
+  * Real-time plot
 
-RF generator control
+    * Left axis: Vdc [V], RFpeak [V]
+    * Right axis: B [T]
+* **Right panel**
 
-RF matching
-
-Recording control
-
-Live RF values
-
-Center panel:
-
-Real-time plot
-
-Left axis: Vdc [V], RFpeak [V]
-
-Right axis: B [T]
-
-Right panel:
-
-Magnet control (LAMP / BUMP)
-
-Control mode, polarity, setpoint, sweep rate
-
-Activity buttons
-
-Live magnet readbacks
+  * Magnet control (LAMP / BUMP)
+  * Control state, polarity, setpoint, sweep rate
+  * Activity buttons
+  * Live magnet readbacks
 
 Includes:
 
-Interactive plot toolbar
+* Interactive plot toolbar
+* Mouse hover measurements
+* Status bar with recording state
+* Green/red communication indicators
 
-Mouse hover measurements
+---
 
-Status bar with recording state
+## Data Recording & Export
 
-Green/red connection indicators
+While recording is active, the following are logged:
 
-Data Recording & Export
+* Timestamp and elapsed time
+* RF:
 
-When recording is active, the following are logged:
+  * DC bias [V]
+  * RF peak voltage [V]
+  * Forward / reflected power [W]
+  * CL / CT [‰]
+* Magnet:
 
-Timestamp & elapsed time
-
-RF:
-
-DC bias [V]
-
-RF peak voltage [V]
-
-Forward / reflected power [W]
-
-CL / CT [‰]
-
-Magnet:
-
-R0 current [A]
-
-R2 current [A]
-
-Magnetic field B [T]
+  * R0 current [A]
+  * R2 current [A]
+  * Magnetic field B [T]
 
 Data can be:
 
-Saved to CSV
+* Saved to CSV
+* Reloaded into the application
+* Used directly in Python, MATLAB, Origin, etc.
 
-Reloaded into the application
+---
 
-Used directly for analysis (Python, MATLAB, Origin, etc.)
+## Installation (Development)
 
-Installation (Development)
-Requirements
+### Python Requirements
+
+```bash
 pip install pyside6 matplotlib pyserial pandas mplcursors pyfirmata pillow
+```
 
-Arduino (for BUMP)
+---
 
-Open Arduino IDE
+### Arduino Setup (for BUMP)
 
-Load:
-File → Examples → Firmata → StandardFirmata
+1. Open Arduino IDE
+2. Load:
 
-Upload to Arduino Uno
+   ```
+   File → Examples → Firmata → StandardFirmata
+   ```
+3. Upload to Arduino Uno
 
-Building a Standalone Executable
-Windows (recommended)
+---
+
+## Building a Standalone Executable
+
+### Windows
+
+```bash
 pyinstaller --onefile --windowed --icon=app.ico main.py
+```
 
+If required:
 
-Optional (if resources are bundled):
-
+```bash
 pyinstaller --onefile --windowed --icon=app.ico --hidden-import=pyfirmata main.py
+```
 
-Splash Screen & Icon
+---
 
-Splash screen: splash_900x500.png
+## Splash Screen & Icon
 
-Application icon:
+* Splash screen: `splash_900x500.png`
+* Application icon:
 
-icon_256.png (PNG)
+  * `icon_256.png`
+  * `app.ico` (Windows multi-resolution)
 
-app.ico (Windows multi-resolution)
+The splash screen is loaded at startup using `QSplashScreen`.
 
-These are loaded at application startup using QSplashScreen.
+---
 
-Licensing
+## License
 
 This project is licensed under:
 
-Creative Commons Attribution–NonCommercial 4.0 International (CC BY-NC 4.0)
+**Creative Commons Attribution–NonCommercial 4.0 International (CC BY-NC 4.0)**
 
 You are free to:
 
-Share and adapt the software
-
-Use it for research and educational purposes
+* Share and adapt the software
+* Use it for research and educational purposes
 
 Under the conditions:
 
-Attribution must be given to Paul Hiret
-
-Commercial use is not permitted
+* Attribution must be given to **Paul Hiret**
+* **Commercial use is not permitted**
 
 Full license text:
-https://creativecommons.org/licenses/by-nc/4.0/
+[https://creativecommons.org/licenses/by-nc/4.0/](https://creativecommons.org/licenses/by-nc/4.0/)
 
-Disclaimer
+---
 
-This software is provided “as is”, without warranty of any kind.
+## Disclaimer
 
-The author assumes no responsibility for:
+This software is provided **“as is”**, without warranty of any kind.
 
-Hardware damage
+The author assumes **no responsibility** for:
 
-Magnet quench events
+* Hardware damage
+* Magnet quench events
+* Plasma instability
+* Data loss
 
-Plasma instability
+**Always follow laboratory safety procedures and manufacturer guidelines.**
 
-Data loss
+---
 
-Always follow your laboratory safety procedures and hardware manufacturer guidelines.
+## Author
 
-Author
-
-Paul Hiret
-University / Research Laboratory Plasma Physics
+**Paul Hiret**
 © 2026
