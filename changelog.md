@@ -1,0 +1,29 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [v1.0.0] – 2026-01-15
+### Added
+- Initial release
+- RF generator control (13.56 MHz)
+- LAMP magnet remote control (IPS120-10)
+- Real-time plotting of Vdc, RFpeak, and B field
+- CSV recording and export
+- Safety clamp on magnet sweep rate
+
+### Safety
+- Sweep rate limited to 25 A/min
+- Reduced to 20 A/min when |R2| > 10 A
+
+---
+
+## [v1.1.0] – 2026-02-03
+### Added
+- Automatic (computer) RF matching mode
+- BUMP magnet support (Arduino-based)
+
+### Changed
+- Magnetic field calculation now uses R0 instead of R2
+
+### Fixed
+- Serial port conflict between RF and magnet connections
