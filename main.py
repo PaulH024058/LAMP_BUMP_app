@@ -1,9 +1,24 @@
+# © 2026 Paul Hiret
+# Licensed under CC BY-NC 4.0
+
+# main.py
+# Standalone GUI for RF generator + Magnet (LAMP IPS120-10 or BUMP Arduino).
+#
+# Install:
+#   pip install pyside6 matplotlib pyserial pandas mplcursors pyfirmata
+#
+# Arduino (BUMP):
+#   Upload "StandardFirmata" once (Arduino IDE -> Examples -> Firmata -> StandardFirmata).
+#
+# Build:
+#   pyinstaller --onefile --windowed --hidden-import=pyfirmata main.py
+
 import sys
 import time
 import math
 import csv
 from dataclasses import dataclass, asdict
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 import pandas as pd
 
@@ -11,21 +26,22 @@ from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QScrollArea, QFrame,
     QVBoxLayout, QHBoxLayout, QGroupBox, QLabel, QPushButton, QComboBox,
-    QCheckBox, QFileDialog, QMessageBox, QStatusBar, QGridLayout,
+    QFileDialog, QMessageBox, QStatusBar, QGridLayout,
     QDoubleSpinBox, QSpinBox
 )
 
-# Serial
 import serial
 import serial.tools.list_ports
 
-# Matplotlib (Qt)
+from PySide6.QtWidgets import QSplashScreen
+from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtCore import Qt
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
-
-# On-mouse measurement readout
 import mplcursors
+
+from pyfirmata import Arduino, util
 
 
 # --------------------------
@@ -36,31 +52,36 @@ def list_com_ports() -> List[str]:
     ports = [p.device for p in serial.tools.list_ports.comports()]
     return ports if ports else ["COM1", "COM2", "COM3", "COM4"]
 
-def safe_float(x, default=math.nan):
-    try:
-        return float(x)
-    except Exception:
-        return default
+def is_nan(x) -> bool:
+    return isinstance(x, float) and math.isnan(x)
 
-def hex_cmd(*hex_bytes: str) -> bytes:
-    return bytes(int(b, 16) for b in hex_bytes)
+def fmt(v, digits=3):
+    if v is None or is_nan(v):
+        return "—"
+    return f"{v:.{digits}f}"
 
 
 # --------------------------
-# Data row model (units updated)
+# Data model (saved to CSV)
 # --------------------------
 
 @dataclass
 class Row:
     t_epoch: float
     elapsed_s: float
-    B_T: float
+
+    # RF
     Vdc_V: float
     RFpeak_V: float
     CL_permil: float
     CT_permil: float
     P_fwd_W: float
     P_refl_W: float
+
+    # Magnet
+    I0_A: float     # R0 demand/output current (LAMP). For BUMP: NaN.
+    I2_A: float     # R2 measured current (LAMP). For BUMP: NaN.
+    B_T: float      # For LAMP: from R0; for BUMP: directly from calibration.
 
 
 # --------------------------
@@ -70,28 +91,35 @@ class Row:
 class Led(QLabel):
     def __init__(self, diameter: int = 14, parent=None):
         super().__init__(parent)
-        self._diameter = diameter
+        self._d = diameter
         self.setFixedSize(diameter, diameter)
         self.set_red()
 
     def set_red(self):
-        self.setStyleSheet(
-            f"background-color: #d33; border: 1px solid #222; border-radius: {self._diameter//2}px;"
-        )
+        self.setStyleSheet(f"background:#d33;border:1px solid #222;border-radius:{self._d//2}px;")
 
     def set_green(self):
-        self.setStyleSheet(
-            f"background-color: #3c3; border: 1px solid #222; border-radius: {self._diameter//2}px;"
-        )
+        self.setStyleSheet(f"background:#3c3;border:1px solid #222;border-radius:{self._d//2}px;")
 
 
 # --------------------------
-# Device backends
+# Magnet controllers
 # --------------------------
 
 class LampMagnetController:
-    """LAMP magnet controller (translated behavior)."""
-    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.05):
+    """
+    Oxford IPS120-10 style commands:
+      Control: C0/C1/C2/C3
+      Activity: A0/A1/A2/A4
+      Setpoint current: I<value>
+      Sweep rate (A/min): S<value>
+      Polarity: P0/P1/P2/P4
+      Readback: R0 (demand/output), R2 (measured)
+      Version: V
+    """
+    B_PER_AMP_T = 0.032458  # B[T] = I[A] * 0.032458 (you requested using R0)
+
+    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.10):
         self.port = port
         self.baud = baud
         self.timeout = timeout
@@ -100,118 +128,175 @@ class LampMagnetController:
 
     def open(self):
         self.ser = serial.Serial(
-            port=self.port, baudrate=self.baud, timeout=self.timeout,
+            self.port,
+            self.baud,
+            timeout=self.timeout,
             stopbits=serial.STOPBITS_TWO
         )
-        self.writeline("C3")
-        _ = self.readline()
+        # Optional: read version to validate comm
+        _ = self.version()
 
-    def writeline(self, s: str):
+    def close(self):
+        try:
+            if self.ser:
+                self.ser.close()
+        finally:
+            self.ser = None
+            time.sleep(0.20)
+
+    def _writeline(self, s: str):
         if self.ser:
             self.ser.write(s.encode("ascii") + self.terminator)
 
-    def readline(self) -> str:
+    def _readline(self) -> str:
         if not self.ser:
             return ""
         return self.ser.readline().decode(errors="ignore").strip()
 
-    def configure(self):
-        self.writeline("S5"); _ = self.readline()
-        self.writeline("I92.750"); _ = self.readline()
-        self.writeline("P2"); _ = self.readline()
+    def version(self) -> str:
+        self._writeline("V")
+        return self._readline()
 
-    def start_ramp(self):
-        self.writeline("A1"); _ = self.readline()
+    def set_control(self, c: int):
+        self._writeline(f"C{c}")
+        _ = self._readline()
 
-    def goto_zero(self):
-        self.writeline("S30"); _ = self.readline()
-        self.writeline("A2"); _ = self.readline()
+    def set_activity(self, a: int):
+        self._writeline(f"A{a}")
+        _ = self._readline()
 
-    def read_current(self) -> float:
-        self.writeline("R0")
-        resp = self.readline()
+    def set_setpoint_A(self, i_set: float):
+        # IPS accepts decimal strings (e.g. I92.750)
+        self._writeline(f"I{i_set:.3f}")
+        _ = self._readline()
+
+    def set_sweeprate_A_per_min(self, s: float):
+        # Many setups use integer; accept float but send as integer A/min to be safe
+        s_int = int(round(s))
+        self._writeline(f"S{s_int}")
+        _ = self._readline()
+
+    def set_polarity(self, p: int):
+        self._writeline(f"P{p}")
+        _ = self._readline()
+
+    def read_R0_A(self) -> float:
+        self._writeline("R0")
+        resp = self._readline()
+        # typical response like "I+12.345" or similar; your MATLAB used resp[1:]
         if len(resp) >= 2:
-            return safe_float(resp[1:])
+            try:
+                return float(resp[1:])
+            except Exception:
+                return math.nan
         return math.nan
 
-    def read_B_T(self) -> float:
-        return self.read_current() * 0.032458
+    def read_R2_A(self) -> float:
+        self._writeline("R2")
+        resp = self._readline()
+        if len(resp) >= 2:
+            try:
+                return float(resp[1:])
+            except Exception:
+                return math.nan
+        return math.nan
 
-    def close(self):
-        try:
-            if self.ser:
-                self.ser.close()
-        finally:
-            self.ser = None
+    def B_from_R0(self, r0_A: float) -> float:
+        if is_nan(r0_A):
+            return math.nan
+        return r0_A * self.B_PER_AMP_T
 
 
 class BumpMagnetController:
-    """Placeholder for BUMP magnet. Replace with your code later."""
-    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.05):
+    """
+    BUMP: read magnetic field only via Arduino UNO A0 using StandardFirmata.
+
+    Calibration (from you):
+      Icoil = (V_A0 - 2.462) / 0.06365
+      B     = Icoil*0.0189 + 0.0037
+    """
+    def __init__(self, port: str):
         self.port = port
-        self.baud = baud
-        self.timeout = timeout
-        self.ser: Optional[serial.Serial] = None
+        self.board = None
+        self.it = None
+        self.a0 = None
+
+        self.v_offset = 2.462
+        self.v_to_i = 0.06365
+        self.i_to_b = 0.0189
+        self.b_offset = 0.0037
 
     def open(self):
-        self.ser = serial.Serial(port=self.port, baudrate=self.baud, timeout=self.timeout)
-
-    def configure(self):
-        pass
-
-    def start_ramp(self):
-        pass
-
-    def goto_zero(self):
-        pass
-
-    def read_B_T(self) -> float:
-        return math.nan
+        last_err = None
+        for _ in range(3):
+            try:
+                self.board = Arduino(self.port)
+                self.it = util.Iterator(self.board)
+                self.it.start()
+                self.a0 = self.board.get_pin("a:0:i")
+                time.sleep(0.25)
+                return
+            except Exception as e:
+                last_err = e
+                try:
+                    if self.board:
+                        self.board.exit()
+                except Exception:
+                    pass
+                self.board = None
+                self.it = None
+                self.a0 = None
+                time.sleep(0.40)
+        raise last_err
 
     def close(self):
         try:
-            if self.ser:
-                self.ser.close()
+            if self.board:
+                try:
+                    self.board.exit()
+                except Exception:
+                    pass
         finally:
-            self.ser = None
+            self.board = None
+            self.it = None
+            self.a0 = None
+            time.sleep(0.25)
 
+    def read_B_T(self) -> float:
+        if not self.a0:
+            return math.nan
+        val = self.a0.read()  # None or 0..1
+        if val is None:
+            return math.nan
+        v = float(val) * 5.0
+        icoil = (v - self.v_offset) / self.v_to_i
+        b = icoil * self.i_to_b + self.b_offset
+        return b
+
+
+# --------------------------
+# RF generator controller (5-byte protocol)
+# --------------------------
 
 class RFGenerator1356:
     """
-    13.56 MHz generator read + control wrapper.
-
-    ✅ Reads implemented from your MATLAB:
-      - DC bias  : 00 D2 00 00 D2
-      - CT       : 01 D5 00 00 D4
-      - CL       : 01 D6 00 00 D7
-      - RFpeak   : 00 D9 00 00 D9
-
-    ⚠️ Control commands (ON/OFF, Power, Match mode, Setpoints) are protocol-dependent.
-    Fill in the CMD_* bytes below once you provide the generator write protocol.
+    5-byte protocol: [ADDR][FUNC][DATA_HI][DATA_LO][CHECK]
+    CHECK = XOR of first 4 bytes.
+    Generator addr = 0x00
+    Matchbox addr  = configurable (default 0x01)
     """
-    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.05):
+
+    ADDR_GEN = 0x00
+
+    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.05, addr_mb: int = 0x01):
         self.port = port
         self.baud = baud
         self.timeout = timeout
+        self.addr_mb = addr_mb
         self.ser: Optional[serial.Serial] = None
 
-        # ---- TODO: fill these when you share protocol ----
-        self.CMD_RF_ON  = None   # bytes
-        self.CMD_RF_OFF = None   # bytes
-
-        # Example for “set power”: may need payload encoding -> implement in set_power_w()
-        # self.CMD_SET_POWER_BASE = None
-
-        # Matching modes could map to different commands:
-        self.CMD_MATCH_MANUAL = None
-        self.CMD_MATCH_AUTO = None
-        self.CMD_MATCH_AUTO_COMPUTER = None
-
-        # CL/CT setpoints: implement encoding in set_target_cl_ct()
-        # -----------------------------------------------
-
     def open(self):
-        self.ser = serial.Serial(port=self.port, baudrate=self.baud, timeout=self.timeout)
+        self.ser = serial.Serial(self.port, self.baud, timeout=self.timeout)
 
     def close(self):
         try:
@@ -219,17 +304,21 @@ class RFGenerator1356:
                 self.ser.close()
         finally:
             self.ser = None
+            time.sleep(0.20)
 
-    def _write(self, payload: bytes):
-        if not self.ser:
-            return
-        self.ser.write(payload)
+    @staticmethod
+    def _frame(addr: int, func: int, data: int) -> bytes:
+        data &= 0xFFFF
+        hi = (data >> 8) & 0xFF
+        lo = data & 0xFF
+        chk = (addr ^ func ^ hi ^ lo) & 0xFF
+        return bytes([addr & 0xFF, func & 0xFF, hi, lo, chk])
 
-    def _query_u16(self, cmd: bytes, read_n: int = 5) -> float:
+    def _txrx_u16(self, addr: int, func: int, data: int = 0, read_n: int = 5) -> float:
         if not self.ser:
             return math.nan
         self.ser.reset_input_buffer()
-        self.ser.write(cmd)
+        self.ser.write(self._frame(addr, func, data))
         resp = self.ser.read(read_n)
         if len(resp) < 4:
             resp += self.ser.read_all()
@@ -237,282 +326,516 @@ class RFGenerator1356:
             return (resp[2] << 8) | resp[3]
         return math.nan
 
-    # ---- Reads (your known working ones) ----
-    def read_vdc_V(self) -> float:
-        return self._query_u16(hex_cmd('00', 'D2', '00', '00', 'D2'))
+    def _write_u16(self, addr: int, func: int, data: int):
+        if not self.ser:
+            return
+        self.ser.write(self._frame(addr, func, int(data)))
 
-    def read_ct_permil(self) -> float:
-        return self._query_u16(hex_cmd('01', 'D5', '00', '00', 'D4'))
-
-    def read_cl_permil(self) -> float:
-        return self._query_u16(hex_cmd('01', 'D6', '00', '00', 'D7'))
-
-    def read_rfpeak_V(self) -> float:
-        return self._query_u16(hex_cmd('00', 'D9', '00', '00', 'D9'))
-
-    # ---- OPTIONAL reads you asked for (need protocol/registers) ----
+    # reads
     def read_forward_power_W(self) -> float:
-        # TODO: replace with correct query when you provide it
-        return math.nan
+        return self._txrx_u16(self.ADDR_GEN, 0xD1, 0)
 
     def read_reflected_power_W(self) -> float:
-        # TODO: replace with correct query when you provide it
-        return math.nan
+        return self._txrx_u16(self.ADDR_GEN, 0xD4, 0)
 
-    # ---- Controls (placeholders until protocol is provided) ----
+    def read_vdc_V(self) -> float:
+        return self._txrx_u16(self.ADDR_GEN, 0xD2, 0)
+
+    def read_rfpeak_V(self) -> float:
+        return self._txrx_u16(self.ADDR_GEN, 0xD9, 0)
+
+    def read_ct_permil(self) -> float:
+        return self._txrx_u16(self.addr_mb, 0xD5, 0)
+
+    def read_cl_permil(self) -> float:
+        return self._txrx_u16(self.addr_mb, 0xD6, 0)
+
+    # writes
     def rf_on(self):
-        if self.CMD_RF_ON:
-            self._write(self.CMD_RF_ON)
+        self._write_u16(self.ADDR_GEN, 0x4F, 1)
 
     def rf_off(self):
-        if self.CMD_RF_OFF:
-            self._write(self.CMD_RF_OFF)
+        self._write_u16(self.ADDR_GEN, 0x4F, 0)
 
     def set_power_w(self, power_w: int):
-        # TODO: encode/set power command based on your protocol
-        # Example idea:
-        # payload = build_command(register=..., value=power_w)
-        # self._write(payload)
-        _ = power_w
+        power_w = max(0, min(int(power_w), 65535))
+        self._write_u16(self.ADDR_GEN, 0x41, power_w)
 
-    def set_matching_mode(self, mode: str):
-        if mode == "Manual" and self.CMD_MATCH_MANUAL:
-            self._write(self.CMD_MATCH_MANUAL)
-        elif mode == "Automatic" and self.CMD_MATCH_AUTO:
-            self._write(self.CMD_MATCH_AUTO)
-        elif mode == "Automatic (Computer)" and self.CMD_MATCH_AUTO_COMPUTER:
-            self._write(self.CMD_MATCH_AUTO_COMPUTER)
+    def set_mb_mode(self, mode_value: int):
+        self._write_u16(self.addr_mb, 0x4D, int(mode_value))
 
-    def set_target_cl_ct(self, cl_target_permil: float, ct_target_permil: float):
-        # TODO: encode and write CL/CT target based on your protocol
-        _ = cl_target_permil
-        _ = ct_target_permil
+    def set_ct_cl(self, ct_permil: int, cl_permil: int):
+        ct = max(0, min(int(ct_permil), 1000))
+        cl = max(0, min(int(cl_permil), 1000))
+        self._write_u16(self.addr_mb, 0x45, ct)
+        self._write_u16(self.addr_mb, 0x46, cl)
 
 
 # --------------------------
-# Worker thread
+# Worker thread (owns devices)
 # --------------------------
 
-class RecorderWorker(QThread):
-    new_row = Signal(object)            # Row
+class DeviceManagerWorker(QThread):
+    telemetry = Signal(object)
     status = Signal(str)
-    finished_clean = Signal()
 
-    rf_connection = Signal(bool)
-    magnet_connection = Signal(bool)
     rf_comm_ok = Signal(bool)
-    magnet_comm_ok = Signal(bool)
+    mag_comm_ok = Signal(bool)
+    recording_state = Signal(bool)
+    rf_mode_state = Signal(str)
+    auto_pc_state = Signal(bool)
 
-    # control feedback (optional)
-    rf_control_status = Signal(str)
+    rf_connected = Signal(bool, str)
+    mag_connected = Signal(bool, str)
 
-    def __init__(
-        self,
-        generator_enabled: bool,
-        rf_port: Optional[str],
-        magnet_mode: str,      # "None" | "LAMP" | "BUMP"
-        magnet_port: Optional[str],
-        sample_period_s: float = 0.2
-    ):
+    def __init__(self, poll_period_s: float = 0.2):
         super().__init__()
-        self.generator_enabled = generator_enabled
-        self.rf_port = rf_port
-        self.magnet_mode = magnet_mode
-        self.magnet_port = magnet_port
-        self.sample_period_s = sample_period_s
-
+        self.poll_period_s = poll_period_s
         self._running = True
+
         self.rf: Optional[RFGenerator1356] = None
-        self.magnet = None
-        self._t0 = None
+
+        self.mag_mode = "None"
+        self.mag_lamp: Optional[LampMagnetController] = None
+        self.mag_bump: Optional[BumpMagnetController] = None
+
+        self._rf_port_connected = ""
+        self._mag_port_connected = ""
+
+        self._recording = False
+        self._t0_record = None
 
         self._rf_last_ok = None
         self._mag_last_ok = None
         self._comm_grace_s = 2.0
 
-        # GUI -> worker command mailbox (simple, thread-safe enough for small payloads)
         self._pending_cmd: Optional[Dict[str, Any]] = None
+
+        # RF matching mode
+        self._match_mode = "Manual"
+
+        # auto(PC) tuning (RF matchbox)
+        self.auto_pc_enabled = False
+        self.auto_step = 20
+        self.auto_min_step = 1
+        self.auto_interval = 0.40
+        self._auto_last = 0.0
+        self._auto_ct = 500
+        self._auto_cl = 500
+
+        # Magnet sweep-rate safety (LAMP)
+        self._last_R2_A = math.nan  # used for sweep-rate clamp threshold
 
     def stop(self):
         self._running = False
 
     @Slot(object)
     def queue_command(self, cmd: Dict[str, Any]):
-        # last-command-wins behavior
         self._pending_cmd = cmd
 
-    def _apply_pending_command(self):
-        if not self._pending_cmd or not self.rf:
-            self._pending_cmd = None
+    def _emit_comm_health(self):
+        now = time.time()
+        rf_ok = self._rf_last_ok is not None and (now - self._rf_last_ok) <= self._comm_grace_s
+        mag_ok = self._mag_last_ok is not None and (now - self._mag_last_ok) <= self._comm_grace_s
+        self.rf_comm_ok.emit(rf_ok)
+        self.mag_comm_ok.emit(mag_ok)
+
+    def _set_recording(self, on: bool):
+        if self._recording == on:
             return
-        cmd = self._pending_cmd
-        self._pending_cmd = None
-
-        try:
-            kind = cmd.get("kind")
-            if kind == "rf_on":
-                self.rf.rf_on()
-                self.rf_control_status.emit("RF ON command sent")
-            elif kind == "rf_off":
-                self.rf.rf_off()
-                self.rf_control_status.emit("RF OFF command sent")
-            elif kind == "set_power":
-                self.rf.set_power_w(int(cmd["power_w"]))
-                self.rf_control_status.emit(f"Power set command sent: {cmd['power_w']} W")
-            elif kind == "set_match_mode":
-                self.rf.set_matching_mode(str(cmd["mode"]))
-                self.rf_control_status.emit(f"Match mode set command sent: {cmd['mode']}")
-            elif kind == "set_targets":
-                self.rf.set_target_cl_ct(float(cmd["cl"]), float(cmd["ct"]))
-                self.rf_control_status.emit(f"Targets set command sent: CL={cmd['cl']} ‰, CT={cmd['ct']} ‰")
-        except Exception as e:
-            self.rf_control_status.emit(f"RF control error: {e}")
-
-    def _open_devices(self):
-        # Magnet
-        self.magnet = None
-        mag_opened = False
-        if self.magnet_mode == "LAMP" and self.magnet_port:
-            self.magnet = LampMagnetController(self.magnet_port)
-            self.magnet.open()
-            self.magnet.configure()
-            self.magnet.start_ramp()
-            mag_opened = True
-            self.status.emit(f"Connected LAMP magnet on {self.magnet_port}")
-        elif self.magnet_mode == "BUMP" and self.magnet_port:
-            self.magnet = BumpMagnetController(self.magnet_port)
-            self.magnet.open()
-            self.magnet.configure()
-            self.magnet.start_ramp()
-            mag_opened = True
-            self.status.emit(f"Connected BUMP magnet on {self.magnet_port}")
+        self._recording = on
+        if on:
+            self._t0_record = time.time()
+            self.status.emit("Recording started")
         else:
-            self.status.emit("Magnet: None")
+            self.status.emit("Recording stopped")
+        self.recording_state.emit(on)
 
-        self.magnet_connection.emit(mag_opened)
-        self.magnet_comm_ok.emit(False)
-        self._mag_last_ok = None
-
-        # RF
-        self.rf = None
-        rf_opened = False
-        if self.generator_enabled and self.rf_port:
-            self.rf = RFGenerator1356(self.rf_port)
-            self.rf.open()
-            rf_opened = True
-            self.status.emit(f"Connected RF generator on {self.rf_port}")
-        else:
-            self.status.emit("RF generator: Off")
-
-        self.rf_connection.emit(rf_opened)
-        self.rf_comm_ok.emit(False)
-        self._rf_last_ok = None
-
-    def _close_devices(self):
+    # ---------- RF connect/disconnect ----------
+    def _disconnect_rf(self):
         try:
             if self.rf:
                 self.rf.close()
         except Exception:
             pass
         self.rf = None
+        self._rf_last_ok = None
+        self._rf_port_connected = ""
+        self.rf_comm_ok.emit(False)
+        self.rf_connected.emit(False, "")
+        self.status.emit("RF disconnected")
 
+        self.auto_pc_enabled = False
+        self.auto_pc_state.emit(False)
+
+    def _connect_rf(self, port: str, addr_mb: int):
+        self._disconnect_rf()
+        self.rf = RFGenerator1356(port=port, addr_mb=addr_mb)
+        self.rf.open()
+        self._rf_port_connected = port
+        self.rf_connected.emit(True, port)
+        self.status.emit(f"RF connected on {port} (MB addr 0x{addr_mb:02X})")
+
+        v = self.rf.read_vdc_V()
+        if not is_nan(v):
+            self._rf_last_ok = time.time()
+        self._emit_comm_health()
+
+    # ---------- Magnet connect/disconnect ----------
+    def _disconnect_mag(self):
         try:
-            if self.magnet:
-                try:
-                    self.magnet.goto_zero()
-                except Exception:
-                    pass
-                self.magnet.close()
+            if self.mag_lamp:
+                self.mag_lamp.close()
         except Exception:
             pass
-        self.magnet = None
+        try:
+            if self.mag_bump:
+                self.mag_bump.close()
+        except Exception:
+            pass
 
-        self.rf_connection.emit(False)
-        self.magnet_connection.emit(False)
-        self.rf_comm_ok.emit(False)
-        self.magnet_comm_ok.emit(False)
+        self.mag_lamp = None
+        self.mag_bump = None
+        self.mag_mode = "None"
+        self._mag_last_ok = None
+        self._mag_port_connected = ""
+        self.mag_comm_ok.emit(False)
+        self.mag_connected.emit(False, "")
+        self.status.emit("Magnet disconnected")
 
-    def _update_comm_health(self):
+    def _connect_mag(self, mode: str, port: Optional[str]):
+        self._disconnect_mag()
+        self.mag_mode = mode
+
+        if mode == "None":
+            self.status.emit("Magnet: None")
+            return
+        if not port:
+            raise ValueError("Magnet port not set")
+
+        if mode == "LAMP":
+            self.mag_lamp = LampMagnetController(port)
+            self.mag_lamp.open()
+            # Default state is Local & Locked on many setups; do not force any state here.
+            # We only verify comm.
+            _ = self.mag_lamp.version()
+
+            # test readbacks
+            r0 = self.mag_lamp.read_R0_A()
+            r2 = self.mag_lamp.read_R2_A()
+            if not is_nan(r2):
+                self._last_R2_A = r2
+            if (not is_nan(r0)) or (not is_nan(r2)):
+                self._mag_last_ok = time.time()
+
+        elif mode == "BUMP":
+            self.mag_bump = BumpMagnetController(port)
+            self.mag_bump.open()
+            b = self.mag_bump.read_B_T()
+            if not is_nan(b):
+                self._mag_last_ok = time.time()
+
+        else:
+            raise ValueError(f"Unknown magnet mode: {mode}")
+
+        self._mag_port_connected = port
+        self.mag_connected.emit(True, port)
+        self.status.emit(f"Magnet {mode} connected on {port}")
+        self._emit_comm_health()
+
+    # ---------- RF match mode ----------
+    def _set_match_mode(self, mode: str):
+        self._match_mode = mode
+        self.rf_mode_state.emit(mode)
+
+        if not self.rf:
+            return
+
+        if mode == "Automatic":
+            self.rf.set_mb_mode(2)
+            self.auto_pc_enabled = False
+            self.auto_pc_state.emit(False)
+            self.status.emit("Match mode set: Automatic (matchbox controls CL/CT)")
+        elif mode == "Manual":
+            self.rf.set_mb_mode(1)
+            self.auto_pc_enabled = False
+            self.auto_pc_state.emit(False)
+            self.status.emit("Match mode set: Manual (computer/user controls CL/CT)")
+        elif mode == "Automatic (Computer)":
+            self.rf.set_mb_mode(1)
+            self.auto_pc_enabled = True
+            self.auto_pc_state.emit(True)
+
+            ct = self.rf.read_ct_permil()
+            cl = self.rf.read_cl_permil()
+            if not is_nan(ct):
+                self._auto_ct = int(ct)
+            if not is_nan(cl):
+                self._auto_cl = int(cl)
+            self.auto_step = max(self.auto_min_step, int(self.auto_step))
+            self.status.emit("Match mode set: Automatic (Computer) — optimizer running")
+
+    def _autotune_step(self):
+        if not (self.auto_pc_enabled and self.rf):
+            return
         now = time.time()
-        rf_ok = self._rf_last_ok is not None and (now - self._rf_last_ok) <= self._comm_grace_s
-        mag_ok = self._mag_last_ok is not None and (now - self._mag_last_ok) <= self._comm_grace_s
-        self.rf_comm_ok.emit(rf_ok)
-        self.magnet_comm_ok.emit(mag_ok)
+        if now - self._auto_last < self.auto_interval:
+            return
+        self._auto_last = now
+
+        pr0 = self.rf.read_reflected_power_W()
+        if is_nan(pr0):
+            return
+
+        ct = self.rf.read_ct_permil()
+        cl = self.rf.read_cl_permil()
+        if not is_nan(ct):
+            self._auto_ct = int(ct)
+        if not is_nan(cl):
+            self._auto_cl = int(cl)
+
+        best_pr = pr0
+        best_ct = self._auto_ct
+        best_cl = self._auto_cl
+        step = int(self.auto_step)
+
+        def try_set(ct_try, cl_try):
+            ct_try = max(0, min(int(ct_try), 1000))
+            cl_try = max(0, min(int(cl_try), 1000))
+            self.rf.set_ct_cl(ct_try, cl_try)
+            time.sleep(0.10)
+            pr = self.rf.read_reflected_power_W()
+            return pr, ct_try, cl_try
+
+        for dct in (+step, -step):
+            pr, ctt, cll = try_set(self._auto_ct + dct, self._auto_cl)
+            if (not is_nan(pr)) and pr < best_pr:
+                best_pr, best_ct, best_cl = pr, ctt, cll
+
+        if best_ct != self._auto_ct or best_cl != self._auto_cl:
+            self.rf.set_ct_cl(best_ct, best_cl)
+            self._auto_ct, self._auto_cl = best_ct, best_cl
+
+        for dcl in (+step, -step):
+            pr, ctt, cll = try_set(self._auto_ct, self._auto_cl + dcl)
+            if (not is_nan(pr)) and pr < best_pr:
+                best_pr, best_ct, best_cl = pr, ctt, cll
+
+        if best_ct != self._auto_ct or best_cl != self._auto_cl:
+            self.rf.set_ct_cl(best_ct, best_cl)
+            self._auto_ct, self._auto_cl = best_ct, best_cl
+
+        if best_pr >= pr0:
+            self.auto_step = max(self.auto_min_step, step // 2)
+
+    # ---------- Magnet command helpers ----------
+    def _lamp(self) -> LampMagnetController:
+        if not self.mag_lamp:
+            raise RuntimeError("LAMP magnet not connected")
+        return self.mag_lamp
+
+    def _apply_cmd(self):
+        if not self._pending_cmd:
+            return
+        cmd = self._pending_cmd
+        self._pending_cmd = None
+        kind = cmd.get("kind")
+
+        try:
+            # RF connect/disconnect
+            if kind == "connect_rf":
+                try:
+                    self._connect_rf(port=cmd["port"], addr_mb=int(cmd["addr_mb"]))
+                except Exception as e:
+                    self.status.emit(f"RF connect failed ({type(e).__name__}): {e}")
+
+            elif kind == "disconnect_rf":
+                self._disconnect_rf()
+
+            # Magnet connect/disconnect
+            elif kind == "connect_mag":
+                try:
+                    self._connect_mag(mode=cmd["mode"], port=cmd.get("port"))
+                except Exception as e:
+                    self.status.emit(f"Magnet connect failed ({type(e).__name__}): {e}")
+
+            elif kind == "disconnect_mag":
+                self._disconnect_mag()
+
+            # RF controls
+            elif kind == "rf_on" and self.rf:
+                self.rf.rf_on()
+                self.status.emit("RF ON sent")
+
+            elif kind == "rf_off" and self.rf:
+                self.rf.rf_off()
+                self.status.emit("RF OFF sent")
+
+            elif kind == "set_power" and self.rf:
+                self.rf.set_power_w(int(cmd["power_w"]))
+                self.status.emit(f"Power set: {int(cmd['power_w'])} W")
+
+            elif kind == "set_match_mode":
+                self._set_match_mode(str(cmd["mode"]))
+
+            elif kind == "set_manual_ctcl" and self.rf:
+                if self._match_mode != "Manual":
+                    self.status.emit("CL/CT write ignored (not in Manual mode)")
+                else:
+                    self.rf.set_ct_cl(int(cmd["ct"]), int(cmd["cl"]))
+                    self.status.emit(f"Manual CT/CL set: CT={int(cmd['ct'])} ‰, CL={int(cmd['cl'])} ‰")
+
+            elif kind == "auto_pc_start":
+                if self._match_mode != "Automatic (Computer)":
+                    self.status.emit("Auto(Computer) start ignored (mode not selected)")
+                else:
+                    self.auto_pc_enabled = True
+                    self.auto_pc_state.emit(True)
+                    self.status.emit("Auto(Computer) optimizer enabled")
+
+            elif kind == "auto_pc_stop":
+                self.auto_pc_enabled = False
+                self.auto_pc_state.emit(False)
+                self.status.emit("Auto(Computer) optimizer stopped")
+
+            elif kind == "auto_pc_params":
+                self.auto_step = int(cmd.get("step", self.auto_step))
+                self.auto_interval = float(cmd.get("interval", self.auto_interval))
+                self.status.emit(f"Auto(Computer) params: step={self.auto_step} ‰, interval={self.auto_interval:.2f}s")
+
+            # Magnet (LAMP) controls
+            elif kind == "mag_control_state":
+                # only valid for LAMP
+                lamp = self._lamp()
+                lamp.set_control(int(cmd["c"]))
+                self.status.emit(f"Magnet control set: C{int(cmd['c'])}")
+
+            elif kind == "mag_activity":
+                lamp = self._lamp()
+                a = int(cmd["a"])
+                lamp.set_activity(a)
+                self.status.emit(f"Magnet activity: A{a}")
+
+            elif kind == "mag_setpoint":
+                lamp = self._lamp()
+                i_set = float(cmd["i_set_A"])
+                lamp.set_setpoint_A(i_set)
+                self.status.emit(f"Magnet setpoint: {i_set:.3f} A")
+
+            elif kind == "mag_sweeprate":
+                lamp = self._lamp()
+                user_s = float(cmd["s_Amin"])
+
+                # clamp rule (A/min): always <=25; if |R2|>10 then <=20
+                r2 = self._last_R2_A
+                max_s = 20.0 if (not is_nan(r2) and abs(r2) > 10.0) else 25.0
+                s_send = max(0.0, min(user_s, max_s))
+
+                lamp.set_sweeprate_A_per_min(s_send)
+                if s_send != user_s:
+                    self.status.emit(f"Sweep rate clamped to {s_send:.0f} A/min (requested {user_s:.0f})")
+                else:
+                    self.status.emit(f"Sweep rate set: {s_send:.0f} A/min")
+
+            elif kind == "mag_polarity":
+                lamp = self._lamp()
+                p = int(cmd["p"])
+                if p not in (0, 1, 2, 4):
+                    raise ValueError("Polarity must be P0/P1/P2/P4")
+                lamp.set_polarity(p)
+                self.status.emit(f"Magnet polarity command: P{p}")
+
+            # Recording
+            elif kind == "start_recording":
+                self._set_recording(True)
+
+            elif kind == "stop_recording":
+                self._set_recording(False)
+
+        except Exception as e:
+            self.status.emit(f"Command error ({kind}): {type(e).__name__}: {e}")
 
     def run(self):
-        self._t0 = time.time()
-        try:
-            self._open_devices()
-        except Exception as e:
-            self.status.emit(f"Device open error: {e}")
-            self.rf_connection.emit(False)
-            self.magnet_connection.emit(False)
-
-        self.status.emit("Recording started")
-
+        self.status.emit("Worker running")
         last = time.time()
+
         while self._running:
-            # apply any queued RF control commands
-            self._apply_pending_command()
+            self._apply_cmd()
+
+            if self._match_mode == "Automatic (Computer)":
+                self._autotune_step()
 
             t = time.time()
-            elapsed = t - self._t0
-
             dt = t - last
-            if dt < self.sample_period_s:
-                time.sleep(max(0.0, self.sample_period_s - dt))
+            if dt < self.poll_period_s:
+                time.sleep(max(0.0, self.poll_period_s - dt))
                 t = time.time()
-                elapsed = t - self._t0
             last = t
 
-            # Magnet
-            try:
-                if self.magnet:
-                    B_T = self.magnet.read_B_T()
-                    if not math.isnan(B_T):
-                        self._mag_last_ok = time.time()
-                else:
-                    B_T = math.nan
-            except Exception:
-                B_T = math.nan
-
-            # RF reads
+            # ---- RF telemetry ----
             Vdc = RFpeak = CL = CT = math.nan
             Pfwd = Prefl = math.nan
-            try:
-                if self.rf:
+            if self.rf:
+                try:
                     Vdc = self.rf.read_vdc_V()
-                    CT = self.rf.read_ct_permil()
-                    CL = self.rf.read_cl_permil()
                     RFpeak = self.rf.read_rfpeak_V()
-
-                    # optional (will be NaN until you provide protocol)
+                    CL = self.rf.read_cl_permil()
+                    CT = self.rf.read_ct_permil()
                     Pfwd = self.rf.read_forward_power_W()
                     Prefl = self.rf.read_reflected_power_W()
-
-                    if any(not math.isnan(v) for v in (Vdc, CT, CL, RFpeak)):
+                    if any(not is_nan(v) for v in (Vdc, RFpeak, CL, CT, Pfwd, Prefl)):
                         self._rf_last_ok = time.time()
-            except Exception:
-                Vdc = RFpeak = CL = CT = Pfwd = Prefl = math.nan
+                except Exception:
+                    pass
 
-            self._update_comm_health()
+            # ---- Magnet telemetry ----
+            I0 = I2 = B = math.nan
+            if self.mag_lamp:
+                try:
+                    I0 = self.mag_lamp.read_R0_A()
+                    I2 = self.mag_lamp.read_R2_A()
+                    if not is_nan(I2):
+                        self._last_R2_A = I2
+                    B = self.mag_lamp.B_from_R0(I0)  # per your request: use R0 for B
+                    if any(not is_nan(v) for v in (I0, I2, B)):
+                        self._mag_last_ok = time.time()
+                except Exception:
+                    pass
+            elif self.mag_bump:
+                try:
+                    B = self.mag_bump.read_B_T()
+                    if not is_nan(B):
+                        self._mag_last_ok = time.time()
+                except Exception:
+                    pass
 
-            row = Row(
-                t_epoch=t,
-                elapsed_s=elapsed,
-                B_T=B_T,
-                Vdc_V=Vdc,
-                RFpeak_V=RFpeak,
-                CL_permil=CL,
-                CT_permil=CT,
-                P_fwd_W=Pfwd,
-                P_refl_W=Prefl,
-            )
-            self.new_row.emit(row)
+            self._emit_comm_health()
 
-        self._close_devices()
-        self.status.emit("Recording stopped")
-        self.finished_clean.emit()
+            elapsed = (t - self._t0_record) if (self._recording and self._t0_record) else 0.0
+            self.telemetry.emit({
+                "t_epoch": t,
+                "elapsed_s": elapsed,
+
+                "Vdc_V": Vdc,
+                "RFpeak_V": RFpeak,
+                "CL_permil": CL,
+                "CT_permil": CT,
+                "P_fwd_W": Pfwd,
+                "P_refl_W": Prefl,
+
+                "I0_A": I0,
+                "I2_A": I2,
+                "B_T": B,
+
+                "recording": self._recording,
+                "match_mode": self._match_mode,
+                "auto_pc_enabled": self.auto_pc_enabled,
+                "mag_mode": self.mag_mode
+            })
+
+        self._disconnect_rf()
+        self._disconnect_mag()
+        self.status.emit("Worker stopped")
 
 
 # --------------------------
@@ -522,7 +845,6 @@ class RecorderWorker(QThread):
 class LivePlot(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
@@ -548,11 +870,9 @@ class LivePlot(QWidget):
         self.ax2.legend(loc="upper right")
 
         self._cursor = mplcursors.cursor([self.line_vdc, self.line_rfpeak, self.line_b], hover=True)
-        self._cursor.connect(
-            "add",
-            lambda sel: sel.annotation.set_text(f"t={sel.target[0]:.2f} s\ny={sel.target[1]:.3f}")
-        )
-
+        self._cursor.connect("add", lambda sel: sel.annotation.set_text(
+            f"t={sel.target[0]:.2f} s\ny={sel.target[1]:.3f}"
+        ))
         self.fig.tight_layout()
 
         self.x, self.vdc, self.rfpeak, self.b = [], [], [], []
@@ -564,32 +884,17 @@ class LivePlot(QWidget):
         self.line_b.set_data([], [])
         self.canvas.draw_idle()
 
-    def append(self, row: Row, max_points: int = 2000):
-        self.x.append(row.elapsed_s)
-        self.vdc.append(row.Vdc_V)
-        self.rfpeak.append(row.RFpeak_V)
-        self.b.append(row.B_T)
+    def append(self, t_s: float, vdc: float, rfpeak: float, b: float, max_points=2000):
+        self.x.append(t_s)
+        self.vdc.append(vdc)
+        self.rfpeak.append(rfpeak)
+        self.b.append(b)
 
         if len(self.x) > max_points:
             self.x = self.x[-max_points:]
             self.vdc = self.vdc[-max_points:]
             self.rfpeak = self.rfpeak[-max_points:]
             self.b = self.b[-max_points:]
-
-        self.line_vdc.set_data(self.x, self.vdc)
-        self.line_rfpeak.set_data(self.x, self.rfpeak)
-        self.line_b.set_data(self.x, self.b)
-
-        self.ax.relim(); self.ax.autoscale_view()
-        self.ax2.relim(); self.ax2.autoscale_view()
-
-        self.canvas.draw_idle()
-
-    def set_from_dataframe(self, df: pd.DataFrame):
-        self.x = df["elapsed_s"].tolist()
-        self.vdc = df["Vdc_V"].tolist()
-        self.rfpeak = df["RFpeak_V"].tolist()
-        self.b = df["B_T"].tolist()
 
         self.line_vdc.set_data(self.x, self.vdc)
         self.line_rfpeak.set_data(self.x, self.rfpeak)
@@ -605,48 +910,55 @@ class LivePlot(QWidget):
 # --------------------------
 
 class MainWindow(QMainWindow):
-    rf_command = Signal(object)  # dict, forwarded to worker.queue_command
+    cmd = Signal(object)
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("LAMP/BUMP Acquisition")
-        self.resize(1350, 780)
+        self.setWindowTitle("Plasma Control UB")
+        self.resize(1600, 850)
 
         self.rows: List[Row] = []
-        self.worker: Optional[RecorderWorker] = None
+
+        # actual connected state (prevents false COM conflicts)
+        self.rf_is_connected = False
+        self.mag_is_connected = False
+        self.rf_connected_port = ""
+        self.mag_connected_port = ""
 
         # Status bar
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self._recording_badge = QLabel("Stopped")
-        self._recording_badge.setStyleSheet("padding: 2px 8px; border: 1px solid #333; border-radius: 6px;")
-        self.status_bar.addPermanentWidget(self._recording_badge)
+        self.badge = QLabel("Stopped")
+        self.badge.setStyleSheet("padding: 2px 8px; border: 1px solid #333; border-radius: 6px;")
+        self.status_bar.addPermanentWidget(self.badge)
         self.status_bar.showMessage("Ready.")
 
+        # 3-column splitter: left controls, center plot, right magnet panel
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(8)
 
-        # Left panel in scroll area
+        # ---------------- LEFT (scroll) ----------------
         left_container = QWidget()
         left_layout = QVBoxLayout(left_container)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.StyledPanel)
-        scroll.setWidget(left_container)
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QFrame.StyledPanel)
+        left_scroll.setWidget(left_container)
 
-        # RF group (status)
+        # RF Group
         rf_group = QGroupBox("RF Generator (13.56 MHz)")
         rf_layout = QVBoxLayout(rf_group)
 
-        rf_header = QHBoxLayout()
-        rf_header.addWidget(QLabel("Device status:"))
+        rf_top = QHBoxLayout()
+        rf_top.addWidget(QLabel("Comm:"))
         self.led_rf = Led()
-        rf_header.addWidget(self.led_rf)
-        rf_header.addStretch(1)
-
-        self.chk_rf_enabled = QCheckBox("Enable RF measurements")
-        self.chk_rf_enabled.setChecked(True)
+        rf_top.addWidget(self.led_rf)
+        rf_top.addStretch(1)
+        self.btn_rf_connect = QPushButton("Connect")
+        self.btn_rf_disconnect = QPushButton("Disconnect")
+        rf_top.addWidget(self.btn_rf_connect)
+        rf_top.addWidget(self.btn_rf_disconnect)
 
         rf_port_row = QHBoxLayout()
         rf_port_row.addWidget(QLabel("COM Port:"))
@@ -654,433 +966,612 @@ class MainWindow(QMainWindow):
         self.cmb_rf_port.addItems(list_com_ports())
         rf_port_row.addWidget(self.cmb_rf_port)
 
-        rf_layout.addLayout(rf_header)
-        rf_layout.addWidget(self.chk_rf_enabled)
+        mb_row = QHBoxLayout()
+        mb_row.addWidget(QLabel("Matchbox addr (hex):"))
+        self.spn_mb_addr = QSpinBox()
+        self.spn_mb_addr.setRange(0, 255)
+        self.spn_mb_addr.setValue(0x01)
+        self.spn_mb_addr.setDisplayIntegerBase(16)
+        self.spn_mb_addr.setPrefix("0x")
+        mb_row.addWidget(self.spn_mb_addr)
+
+        rf_layout.addLayout(rf_top)
         rf_layout.addLayout(rf_port_row)
+        rf_layout.addLayout(mb_row)
 
-        # Magnet group (status)
-        mag_group = QGroupBox("Magnet")
-        mag_layout = QVBoxLayout(mag_group)
+        # RF Control box
+        rfctrl = QGroupBox("RF Control (works before recording)")
+        rfctrl_l = QVBoxLayout(rfctrl)
 
-        mag_header = QHBoxLayout()
-        mag_header.addWidget(QLabel("Device status:"))
-        self.led_mag = Led()
-        mag_header.addWidget(self.led_mag)
-        mag_header.addStretch(1)
-
-        mag_mode_row = QHBoxLayout()
-        mag_mode_row.addWidget(QLabel("Mode:"))
-        self.cmb_magnet_mode = QComboBox()
-        self.cmb_magnet_mode.addItems(["None", "LAMP", "BUMP"])
-        mag_mode_row.addWidget(self.cmb_magnet_mode)
-
-        mag_port_row = QHBoxLayout()
-        mag_port_row.addWidget(QLabel("COM Port:"))
-        self.cmb_magnet_port = QComboBox()
-        self.cmb_magnet_port.addItems(list_com_ports())
-        mag_port_row.addWidget(self.cmb_magnet_port)
-
-        mag_layout.addLayout(mag_header)
-        mag_layout.addLayout(mag_mode_row)
-        mag_layout.addLayout(mag_port_row)
-
-        # Controls
-        ctrl_group = QGroupBox("Recording")
-        ctrl_layout = QVBoxLayout(ctrl_group)
-
-        btn_row1 = QHBoxLayout()
-        self.btn_start = QPushButton("Start")
-        self.btn_stop = QPushButton("Stop")
-        self.btn_stop.setEnabled(False)
-        btn_row1.addWidget(self.btn_start)
-        btn_row1.addWidget(self.btn_stop)
-
-        btn_row2 = QHBoxLayout()
-        self.btn_load = QPushButton("Load CSV")
-        self.btn_save = QPushButton("Save CSV As…")
-        btn_row2.addWidget(self.btn_load)
-        btn_row2.addWidget(self.btn_save)
-
-        self.lbl_panel_status = QLabel("Ready.")
-        self.lbl_panel_status.setWordWrap(True)
-
-        ctrl_layout.addLayout(btn_row1)
-        ctrl_layout.addLayout(btn_row2)
-        ctrl_layout.addWidget(self.lbl_panel_status)
-
-        # RF Control panel (new)
-        rfctrl_group = QGroupBox("RF Control")
-        rfctrl_layout = QVBoxLayout(rfctrl_group)
-
-        rfctrl_buttons = QHBoxLayout()
+        onoff = QHBoxLayout()
         self.btn_rf_on = QPushButton("RF ON")
         self.btn_rf_off = QPushButton("RF OFF")
-        rfctrl_buttons.addWidget(self.btn_rf_on)
-        rfctrl_buttons.addWidget(self.btn_rf_off)
+        onoff.addWidget(self.btn_rf_on)
+        onoff.addWidget(self.btn_rf_off)
 
-        power_row = QHBoxLayout()
-        power_row.addWidget(QLabel("Power set [W]:"))
+        powrow = QHBoxLayout()
+        powrow.addWidget(QLabel("Power set [W]:"))
         self.spn_power = QSpinBox()
         self.spn_power.setRange(0, 5000)
         self.spn_power.setValue(20)
-        power_row.addWidget(self.spn_power)
+        powrow.addWidget(self.spn_power)
         self.btn_set_power = QPushButton("Apply")
-        power_row.addWidget(self.btn_set_power)
+        powrow.addWidget(self.btn_set_power)
 
-        match_row = QHBoxLayout()
-        match_row.addWidget(QLabel("Matching mode:"))
+        matchrow = QHBoxLayout()
+        matchrow.addWidget(QLabel("Matching mode:"))
         self.cmb_match = QComboBox()
         self.cmb_match.addItems(["Manual", "Automatic", "Automatic (Computer)"])
-        match_row.addWidget(self.cmb_match)
+        matchrow.addWidget(self.cmb_match)
         self.btn_set_match = QPushButton("Apply")
-        match_row.addWidget(self.btn_set_match)
+        matchrow.addWidget(self.btn_set_match)
 
-        targets = QGridLayout()
-        targets.addWidget(QLabel("CL target [‰]:"), 0, 0)
-        self.spn_cl_target = QDoubleSpinBox()
-        self.spn_cl_target.setRange(-10000, 10000)
-        self.spn_cl_target.setDecimals(1)
-        self.spn_cl_target.setValue(0.0)
-        targets.addWidget(self.spn_cl_target, 0, 1)
+        manual_ctcl = QGridLayout()
+        manual_ctcl.addWidget(QLabel("CT set [‰]:"), 0, 0)
+        self.spn_ct = QDoubleSpinBox()
+        self.spn_ct.setRange(0, 1000)
+        self.spn_ct.setDecimals(0)
+        self.spn_ct.setValue(500)
+        manual_ctcl.addWidget(self.spn_ct, 0, 1)
 
-        targets.addWidget(QLabel("CT target [‰]:"), 1, 0)
-        self.spn_ct_target = QDoubleSpinBox()
-        self.spn_ct_target.setRange(-10000, 10000)
-        self.spn_ct_target.setDecimals(1)
-        self.spn_ct_target.setValue(0.0)
-        targets.addWidget(self.spn_ct_target, 1, 1)
+        manual_ctcl.addWidget(QLabel("CL set [‰]:"), 1, 0)
+        self.spn_cl = QDoubleSpinBox()
+        self.spn_cl.setRange(0, 1000)
+        self.spn_cl.setDecimals(0)
+        self.spn_cl.setValue(500)
+        manual_ctcl.addWidget(self.spn_cl, 1, 1)
 
-        self.btn_set_targets = QPushButton("Set targets")
-        targets.addWidget(self.btn_set_targets, 2, 0, 1, 2)
+        self.btn_set_ctcl = QPushButton("Apply CT/CL (Manual)")
+        manual_ctcl.addWidget(self.btn_set_ctcl, 2, 0, 1, 2)
 
-        # RF readbacks (in RF control box)
-        rf_readbacks = QGridLayout()
+        autopc = QGroupBox("Automatic (Computer) optimizer (RF match)")
+        autopc_g = QGridLayout(autopc)
+        autopc_g.addWidget(QLabel("Step [‰]:"), 0, 0)
+        self.spn_auto_step = QSpinBox()
+        self.spn_auto_step.setRange(1, 200)
+        self.spn_auto_step.setValue(20)
+        autopc_g.addWidget(self.spn_auto_step, 0, 1)
+
+        autopc_g.addWidget(QLabel("Interval [s]:"), 1, 0)
+        self.spn_auto_interval = QDoubleSpinBox()
+        self.spn_auto_interval.setRange(0.05, 5.0)
+        self.spn_auto_interval.setDecimals(2)
+        self.spn_auto_interval.setValue(0.40)
+        autopc_g.addWidget(self.spn_auto_interval, 1, 1)
+
+        self.btn_auto_apply = QPushButton("Apply params")
+        self.btn_auto_start = QPushButton("Start optimizer")
+        self.btn_auto_stop = QPushButton("Stop optimizer")
+        autopc_g.addWidget(self.btn_auto_apply, 2, 0, 1, 2)
+        autopc_g.addWidget(self.btn_auto_start, 3, 0)
+        autopc_g.addWidget(self.btn_auto_stop, 3, 1)
+
+        rb = QGridLayout()
         self.rb_pfwd = QLabel("—")
         self.rb_prefl = QLabel("—")
         self.rb_vdc = QLabel("—")
+        self.rb_rfpeak = QLabel("—")
         self.rb_cl = QLabel("—")
         self.rb_ct = QLabel("—")
+        rb.addWidget(QLabel("Forward power [W]:"), 0, 0); rb.addWidget(self.rb_pfwd, 0, 1)
+        rb.addWidget(QLabel("Reflected power [W]:"), 1, 0); rb.addWidget(self.rb_prefl, 1, 1)
+        rb.addWidget(QLabel("DC bias [V]:"), 2, 0); rb.addWidget(self.rb_vdc, 2, 1)
+        rb.addWidget(QLabel("RFpeak [V]:"), 3, 0); rb.addWidget(self.rb_rfpeak, 3, 1)
+        rb.addWidget(QLabel("CL [‰]:"), 4, 0); rb.addWidget(self.rb_cl, 4, 1)
+        rb.addWidget(QLabel("CT [‰]:"), 5, 0); rb.addWidget(self.rb_ct, 5, 1)
 
-        rf_readbacks.addWidget(QLabel("Power [W]:"), 0, 0)
-        rf_readbacks.addWidget(self.rb_pfwd, 0, 1)
-        rf_readbacks.addWidget(QLabel("Refl. power [W]:"), 1, 0)
-        rf_readbacks.addWidget(self.rb_prefl, 1, 1)
-        rf_readbacks.addWidget(QLabel("DC bias [V]:"), 2, 0)
-        rf_readbacks.addWidget(self.rb_vdc, 2, 1)
-        rf_readbacks.addWidget(QLabel("CL [‰]:"), 3, 0)
-        rf_readbacks.addWidget(self.rb_cl, 3, 1)
-        rf_readbacks.addWidget(QLabel("CT [‰]:"), 4, 0)
-        rf_readbacks.addWidget(self.rb_ct, 4, 1)
+        self.lbl_left_status = QLabel("")
+        self.lbl_left_status.setWordWrap(True)
 
-        self.lbl_rfctrl_status = QLabel("")
-        self.lbl_rfctrl_status.setWordWrap(True)
+        rfctrl_l.addLayout(onoff)
+        rfctrl_l.addLayout(powrow)
+        rfctrl_l.addLayout(matchrow)
+        rfctrl_l.addLayout(manual_ctcl)
+        rfctrl_l.addWidget(autopc)
+        rfctrl_l.addSpacing(6)
+        rfctrl_l.addLayout(rb)
+        rfctrl_l.addWidget(self.lbl_left_status)
 
-        rfctrl_layout.addLayout(rfctrl_buttons)
-        rfctrl_layout.addLayout(power_row)
-        rfctrl_layout.addLayout(match_row)
-        rfctrl_layout.addLayout(targets)
-        rfctrl_layout.addSpacing(6)
-        rfctrl_layout.addLayout(rf_readbacks)
-        rfctrl_layout.addWidget(self.lbl_rfctrl_status)
+        # Recording Panel
+        rec_group = QGroupBox("Recording")
+        rec_layout = QVBoxLayout(rec_group)
 
-        # Live values display (bottom)
-        live_group = QGroupBox("Live values")
-        live_grid = QGridLayout(live_group)
+        r1 = QHBoxLayout()
+        self.btn_start = QPushButton("Start Recording")
+        self.btn_stop = QPushButton("Stop Recording")
+        self.btn_stop.setEnabled(False)
+        r1.addWidget(self.btn_start)
+        r1.addWidget(self.btn_stop)
+
+        r2 = QHBoxLayout()
+        self.btn_load = QPushButton("Load CSV")
+        self.btn_save = QPushButton("Save CSV As…")
+        r2.addWidget(self.btn_load)
+        r2.addWidget(self.btn_save)
+
+        self.lbl_rec_status = QLabel("Ready.")
+        self.lbl_rec_status.setWordWrap(True)
+
+        rec_layout.addLayout(r1)
+        rec_layout.addLayout(r2)
+        rec_layout.addWidget(self.lbl_rec_status)
+
+        # Live values (RF + B)
+        live = QGroupBox("Live values")
+        live_g = QGridLayout(live)
 
         self.val_vdc = QLabel("—")
         self.val_rfpeak = QLabel("—")
-        self.val_b = QLabel("—")
         self.val_cl = QLabel("—")
         self.val_ct = QLabel("—")
+        self.val_b = QLabel("—")
 
-        live_grid.addWidget(QLabel("Vdc [V]:"), 0, 0)
-        live_grid.addWidget(self.val_vdc, 0, 1)
-        live_grid.addWidget(QLabel("RFpeak [V]:"), 1, 0)
-        live_grid.addWidget(self.val_rfpeak, 1, 1)
-        live_grid.addWidget(QLabel("CL [‰]:"), 2, 0)
-        live_grid.addWidget(self.val_cl, 2, 1)
-        live_grid.addWidget(QLabel("CT [‰]:"), 3, 0)
-        live_grid.addWidget(self.val_ct, 3, 1)
-        live_grid.addWidget(QLabel("B [T]:"), 4, 0)
-        live_grid.addWidget(self.val_b, 4, 1)
+        live_g.addWidget(QLabel("Vdc [V]:"), 0, 0); live_g.addWidget(self.val_vdc, 0, 1)
+        live_g.addWidget(QLabel("RFpeak [V]:"), 1, 0); live_g.addWidget(self.val_rfpeak, 1, 1)
+        live_g.addWidget(QLabel("CL [‰]:"), 2, 0); live_g.addWidget(self.val_cl, 2, 1)
+        live_g.addWidget(QLabel("CT [‰]:"), 3, 0); live_g.addWidget(self.val_ct, 3, 1)
+        live_g.addWidget(QLabel("B [T]:"), 4, 0); live_g.addWidget(self.val_b, 4, 1)
 
-        # Assemble left panel
         left_layout.addWidget(rf_group)
-        left_layout.addWidget(mag_group)
-        left_layout.addWidget(ctrl_group)
-        left_layout.addWidget(rfctrl_group)
-        left_layout.addWidget(live_group)
+        left_layout.addWidget(rfctrl)
+        left_layout.addWidget(rec_group)
+        left_layout.addWidget(live)
         left_layout.addStretch(1)
 
-        # Right: plot
+        # ---------------- CENTER (plot) ----------------
         self.plot = LivePlot()
 
-        splitter.addWidget(scroll)
+        # ---------------- RIGHT (magnet panel) ----------------
+        right_container = QWidget()
+        right_layout = QVBoxLayout(right_container)
+
+        mag_group = QGroupBox("Magnet (LAMP IPS120-10 / BUMP Arduino)")
+        mag_layout = QVBoxLayout(mag_group)
+
+        mag_top = QHBoxLayout()
+        mag_top.addWidget(QLabel("Comm:"))
+        self.led_mag = Led()
+        mag_top.addWidget(self.led_mag)
+        mag_top.addStretch(1)
+        self.btn_mag_connect = QPushButton("Connect")
+        self.btn_mag_disconnect = QPushButton("Disconnect")
+        mag_top.addWidget(self.btn_mag_connect)
+        mag_top.addWidget(self.btn_mag_disconnect)
+
+        mag_mode_row = QHBoxLayout()
+        mag_mode_row.addWidget(QLabel("Mode:"))
+        self.cmb_mag_mode = QComboBox()
+        self.cmb_mag_mode.addItems(["None", "LAMP", "BUMP"])
+        mag_mode_row.addWidget(self.cmb_mag_mode)
+
+        mag_port_row = QHBoxLayout()
+        mag_port_row.addWidget(QLabel("COM Port:"))
+        self.cmb_mag_port = QComboBox()
+        self.cmb_mag_port.addItems(list_com_ports())
+        mag_port_row.addWidget(self.cmb_mag_port)
+
+        mag_layout.addLayout(mag_top)
+        mag_layout.addLayout(mag_mode_row)
+        mag_layout.addLayout(mag_port_row)
+
+        lamp_ctrl = QGroupBox("LAMP Remote Control")
+        lamp_g = QGridLayout(lamp_ctrl)
+
+        # Control state
+        lamp_g.addWidget(QLabel("Control state:"), 0, 0)
+        self.cmb_control_state = QComboBox()
+        self.cmb_control_state.addItems([
+            "C0 Local & Locked",
+            "C1 Remote & Locked",
+            "C2 Local & Unlocked",
+            "C3 Remote & Unlocked",
+        ])
+        lamp_g.addWidget(self.cmb_control_state, 0, 1)
+        self.btn_apply_control = QPushButton("Apply")
+        lamp_g.addWidget(self.btn_apply_control, 0, 2)
+
+        # Polarity
+        lamp_g.addWidget(QLabel("Polarity:"), 1, 0)
+        self.cmb_polarity = QComboBox()
+        self.cmb_polarity.addItems([
+            "P0 No action",
+            "P1 Set positive current",
+            "P2 Set negative current",
+            "P4 Swap polarity",
+        ])
+        lamp_g.addWidget(self.cmb_polarity, 1, 1)
+        self.btn_apply_polarity = QPushButton("Apply")
+        lamp_g.addWidget(self.btn_apply_polarity, 1, 2)
+
+        # Setpoint
+        lamp_g.addWidget(QLabel("Setpoint [A]:"), 2, 0)
+        self.spn_setpoint = QDoubleSpinBox()
+        self.spn_setpoint.setRange(-200.0, 200.0)
+        self.spn_setpoint.setDecimals(3)
+        self.spn_setpoint.setValue(0.0)
+        lamp_g.addWidget(self.spn_setpoint, 2, 1)
+        self.btn_apply_setpoint = QPushButton("Apply")
+        lamp_g.addWidget(self.btn_apply_setpoint, 2, 2)
+
+        # Sweep rate (A/min)
+        lamp_g.addWidget(QLabel("Sweep rate [A/min]:"), 3, 0)
+        self.spn_sweeprate = QDoubleSpinBox()
+        self.spn_sweeprate.setRange(0.0, 1000.0)
+        self.spn_sweeprate.setDecimals(0)
+        self.spn_sweeprate.setValue(5.0)
+        lamp_g.addWidget(self.spn_sweeprate, 3, 1)
+        self.btn_apply_sweeprate = QPushButton("Apply")
+        lamp_g.addWidget(self.btn_apply_sweeprate, 3, 2)
+
+        # Activity buttons
+        self.btn_hold = QPushButton("Hold (A0)")
+        self.btn_goto_set = QPushButton("Goto setpoint (A1)")
+        self.btn_goto_zero = QPushButton("Goto zero (A2)")
+        lamp_g.addWidget(self.btn_hold, 4, 0, 1, 3)
+        lamp_g.addWidget(self.btn_goto_set, 5, 0, 1, 3)
+        lamp_g.addWidget(self.btn_goto_zero, 6, 0, 1, 3)
+
+        # Live magnet readbacks
+        mag_live = QGroupBox("Magnet live readbacks")
+        magl = QGridLayout(mag_live)
+        self.lbl_r0 = QLabel("—")
+        self.lbl_r2 = QLabel("—")
+        self.lbl_b = QLabel("—")
+        magl.addWidget(QLabel("R0 demand [A]:"), 0, 0); magl.addWidget(self.lbl_r0, 0, 1)
+        magl.addWidget(QLabel("R2 measured [A]:"), 1, 0); magl.addWidget(self.lbl_r2, 1, 1)
+        magl.addWidget(QLabel("B [T] (from R0):"), 2, 0); magl.addWidget(self.lbl_b, 2, 1)
+
+        self.lbl_mag_status = QLabel("")
+        self.lbl_mag_status.setWordWrap(True)
+
+        mag_layout.addWidget(lamp_ctrl)
+        mag_layout.addWidget(mag_live)
+        mag_layout.addWidget(self.lbl_mag_status)
+
+        right_layout.addWidget(mag_group)
+        right_layout.addStretch(1)
+
+        # Assemble 3-panel layout
+        splitter.addWidget(left_scroll)
         splitter.addWidget(self.plot)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([420, 930])
+        splitter.addWidget(right_container)
+        splitter.setSizes([460, 900, 440])
         self.setCentralWidget(splitter)
 
-        # Wiring
-        self.cmb_magnet_mode.currentTextChanged.connect(self._update_magnet_controls)
-        self.chk_rf_enabled.stateChanged.connect(self._update_rf_controls)
+        # Worker
+        self.worker = DeviceManagerWorker(poll_period_s=0.2)
+        self.cmd.connect(self.worker.queue_command)
+        self.worker.telemetry.connect(self.on_telem)
+        self.worker.status.connect(self.set_status_text)
+        self.worker.rf_comm_ok.connect(self.on_rf_comm)
+        self.worker.mag_comm_ok.connect(self.on_mag_comm)
+        self.worker.recording_state.connect(self.on_recording_state)
+        self.worker.rf_mode_state.connect(self.on_match_mode_state)
+        self.worker.auto_pc_state.connect(self.on_auto_pc_state)
+        self.worker.rf_connected.connect(self.on_rf_connected)
+        self.worker.mag_connected.connect(self.on_mag_connected)
+        self.worker.start()
 
-        self.btn_start.clicked.connect(self.start_recording)
-        self.btn_stop.clicked.connect(self.stop_recording)
+        # Wire UI actions (RF)
+        self.btn_rf_connect.clicked.connect(self.connect_rf)
+        self.btn_rf_disconnect.clicked.connect(lambda: self.cmd.emit({"kind": "disconnect_rf"}))
+        self.btn_rf_on.clicked.connect(lambda: self.cmd.emit({"kind": "rf_on"}))
+        self.btn_rf_off.clicked.connect(lambda: self.cmd.emit({"kind": "rf_off"}))
+        self.btn_set_power.clicked.connect(lambda: self.cmd.emit({"kind": "set_power", "power_w": int(self.spn_power.value())}))
+        self.btn_set_match.clicked.connect(self.apply_match_mode)
+        self.btn_set_ctcl.clicked.connect(self.apply_manual_ctcl)
+        self.btn_auto_apply.clicked.connect(self.apply_auto_params)
+        self.btn_auto_start.clicked.connect(lambda: self.cmd.emit({"kind": "auto_pc_start"}))
+        self.btn_auto_stop.clicked.connect(lambda: self.cmd.emit({"kind": "auto_pc_stop"}))
+
+        # Wire UI actions (Recording)
+        self.btn_start.clicked.connect(lambda: self.cmd.emit({"kind": "start_recording"}))
+        self.btn_stop.clicked.connect(lambda: self.cmd.emit({"kind": "stop_recording"}))
         self.btn_load.clicked.connect(self.load_csv)
         self.btn_save.clicked.connect(self.save_csv_as)
 
-        # RF control wiring
-        self.btn_rf_on.clicked.connect(lambda: self._send_rf_cmd({"kind": "rf_on"}))
-        self.btn_rf_off.clicked.connect(lambda: self._send_rf_cmd({"kind": "rf_off"}))
-        self.btn_set_power.clicked.connect(self._on_set_power)
-        self.btn_set_match.clicked.connect(self._on_set_match_mode)
-        self.btn_set_targets.clicked.connect(self._on_set_targets)
-        self.cmb_match.currentTextChanged.connect(self._update_target_enable)
+        # Wire UI actions (Magnet)
+        self.btn_mag_connect.clicked.connect(self.connect_mag)
+        self.btn_mag_disconnect.clicked.connect(lambda: self.cmd.emit({"kind": "disconnect_mag"}))
 
-        self._update_magnet_controls(self.cmb_magnet_mode.currentText())
-        self._update_rf_controls()
-        self._update_target_enable(self.cmb_match.currentText())
-        self._set_recording_ui(False)
+        self.btn_apply_control.clicked.connect(self.apply_mag_control_state)
+        self.btn_apply_polarity.clicked.connect(self.apply_mag_polarity)
+        self.btn_apply_setpoint.clicked.connect(self.apply_mag_setpoint)
+        self.btn_apply_sweeprate.clicked.connect(self.apply_mag_sweeprate)
+        self.btn_hold.clicked.connect(lambda: self.cmd.emit({"kind": "mag_activity", "a": 0}))
+        self.btn_goto_set.clicked.connect(lambda: self.cmd.emit({"kind": "mag_activity", "a": 1}))
+        self.btn_goto_zero.clicked.connect(lambda: self.cmd.emit({"kind": "mag_activity", "a": 2}))
+
+        # Mode-dependent enables
+        self.cmb_match.currentTextChanged.connect(self.update_rf_mode_enables)
+        self.cmb_mag_mode.currentTextChanged.connect(self.update_mag_mode_enables)
+        self.update_rf_mode_enables(self.cmb_match.currentText())
+        self.update_mag_mode_enables(self.cmb_mag_mode.currentText())
 
         self.led_rf.set_red()
         self.led_mag.set_red()
 
-    def _set_recording_ui(self, recording: bool):
-        if recording:
-            self._recording_badge.setText("Recording")
-            self._recording_badge.setStyleSheet(
-                "padding: 2px 8px; border: 1px solid #333; border-radius: 6px; background: #ffe08a;"
-            )
-        else:
-            self._recording_badge.setText("Stopped")
-            self._recording_badge.setStyleSheet(
-                "padding: 2px 8px; border: 1px solid #333; border-radius: 6px;"
-            )
+    # ---------------- lifecycle ----------------
 
-    def set_status(self, s: str):
-        self.lbl_panel_status.setText(s)
+    def closeEvent(self, event):
+        try:
+            self.worker.stop()
+            self.worker.wait(2000)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    # ---------------- connected state ----------------
+
+    @Slot(bool, str)
+    def on_rf_connected(self, ok: bool, port: str):
+        self.rf_is_connected = ok
+        self.rf_connected_port = port if ok else ""
+
+    @Slot(bool, str)
+    def on_mag_connected(self, ok: bool, port: str):
+        self.mag_is_connected = ok
+        self.mag_connected_port = port if ok else ""
+
+    # ---------------- UI enables ----------------
+
+    def update_rf_mode_enables(self, mode: str):
+        manual = (mode == "Manual")
+        self.spn_ct.setEnabled(manual)
+        self.spn_cl.setEnabled(manual)
+        self.btn_set_ctcl.setEnabled(manual)
+
+        auto_pc = (mode == "Automatic (Computer)")
+        self.spn_auto_step.setEnabled(auto_pc)
+        self.spn_auto_interval.setEnabled(auto_pc)
+        self.btn_auto_apply.setEnabled(auto_pc)
+        self.btn_auto_start.setEnabled(auto_pc)
+        self.btn_auto_stop.setEnabled(auto_pc)
+
+    def update_mag_mode_enables(self, mode: str):
+        lamp = (mode == "LAMP")
+        # LAMP control widgets enabled only in LAMP mode; BUMP is read-only
+        for w in (
+            self.cmb_control_state, self.btn_apply_control,
+            self.cmb_polarity, self.btn_apply_polarity,
+            self.spn_setpoint, self.btn_apply_setpoint,
+            self.spn_sweeprate, self.btn_apply_sweeprate,
+            self.btn_hold, self.btn_goto_set, self.btn_goto_zero
+        ):
+            w.setEnabled(lamp)
+
+    # ---------------- Connect actions with real COM-conflict logic ----------------
+
+    def connect_rf(self):
+        rf_port = self.cmb_rf_port.currentText()
+        if not rf_port:
+            QMessageBox.warning(self, "No COM port", "Select a COM port for the RF generator.")
+            return
+
+        # block only if magnet is actually connected on same port
+        if self.mag_is_connected and self.mag_connected_port == rf_port:
+            QMessageBox.warning(self, "COM port busy",
+                                f"{rf_port} is already in use by the Magnet connection. Disconnect Magnet first.")
+            return
+
+        addr_mb = int(self.spn_mb_addr.value())
+        self.cmd.emit({"kind": "connect_rf", "port": rf_port, "addr_mb": addr_mb})
+
+    def connect_mag(self):
+        mode = self.cmb_mag_mode.currentText()
+        mag_port = self.cmb_mag_port.currentText() if mode != "None" else None
+
+        if mode != "None":
+            if not mag_port:
+                QMessageBox.warning(self, "No COM port", "Select a COM port for the Magnet.")
+                return
+
+            # block only if RF is actually connected on same port
+            if self.rf_is_connected and self.rf_connected_port == mag_port:
+                QMessageBox.warning(self, "COM port busy",
+                                    f"{mag_port} is already in use by the RF connection. Disconnect RF first.")
+                return
+
+        self.cmd.emit({"kind": "connect_mag", "mode": mode, "port": mag_port})
+
+    # ---------------- RF commands ----------------
+
+    def apply_match_mode(self):
+        mode = self.cmb_match.currentText()
+        self.cmd.emit({"kind": "set_match_mode", "mode": mode})
+
+    def apply_manual_ctcl(self):
+        self.cmd.emit({"kind": "set_manual_ctcl", "ct": int(self.spn_ct.value()), "cl": int(self.spn_cl.value())})
+
+    def apply_auto_params(self):
+        self.cmd.emit({"kind": "auto_pc_params", "step": int(self.spn_auto_step.value()),
+                       "interval": float(self.spn_auto_interval.value())})
+
+    # ---------------- Magnet commands ----------------
+
+    def apply_mag_control_state(self):
+        text = self.cmb_control_state.currentText()
+        # "C0 ..." -> extract digit after 'C'
+        c = int(text[1])
+        self.cmd.emit({"kind": "mag_control_state", "c": c})
+
+    def apply_mag_polarity(self):
+        text = self.cmb_polarity.currentText()
+        # "P4 ..." -> extract number after 'P' (can be 0/1/2/4)
+        p = int(text[1])
+        self.cmd.emit({"kind": "mag_polarity", "p": p})
+
+    def apply_mag_setpoint(self):
+        self.cmd.emit({"kind": "mag_setpoint", "i_set_A": float(self.spn_setpoint.value())})
+
+    def apply_mag_sweeprate(self):
+        self.cmd.emit({"kind": "mag_sweeprate", "s_Amin": float(self.spn_sweeprate.value())})
+
+    # ---------------- Worker callbacks ----------------
+
+    @Slot(str)
+    def set_status_text(self, s: str):
+        self.lbl_left_status.setText(s)
+        self.lbl_rec_status.setText(s)
+        self.lbl_mag_status.setText(s)
         self.status_bar.showMessage(s)
 
-    @Slot()
-    def _update_rf_controls(self):
-        enabled = self.chk_rf_enabled.isChecked()
-        self.cmb_rf_port.setEnabled(enabled)
-        # also disable RF control panel buttons when RF measurement is disabled
-        for w in [self.btn_rf_on, self.btn_rf_off, self.spn_power, self.btn_set_power,
-                  self.cmb_match, self.btn_set_match, self.spn_cl_target, self.spn_ct_target,
-                  self.btn_set_targets]:
-            w.setEnabled(enabled)
-        if not enabled:
-            self.led_rf.set_red()
-
-    @Slot(str)
-    def _update_magnet_controls(self, mode: str):
-        use_port = mode in ("LAMP", "BUMP")
-        self.cmb_magnet_port.setEnabled(use_port)
-        if mode == "None":
-            self.led_mag.set_red()
-
-    @Slot(str)
-    def _update_target_enable(self, mode: str):
-        # “set CL/CT if neither the mode is manual”
-        enabled = (mode != "Manual")
-        self.spn_cl_target.setEnabled(enabled and self.chk_rf_enabled.isChecked())
-        self.spn_ct_target.setEnabled(enabled and self.chk_rf_enabled.isChecked())
-        self.btn_set_targets.setEnabled(enabled and self.chk_rf_enabled.isChecked())
-
-    # LED logic: green only if comm ok
     @Slot(bool)
     def on_rf_comm(self, ok: bool):
-        if self.chk_rf_enabled.isChecked():
-            self.led_rf.set_green() if ok else self.led_rf.set_red()
+        self.led_rf.set_green() if ok else self.led_rf.set_red()
 
     @Slot(bool)
     def on_mag_comm(self, ok: bool):
-        if self.cmb_magnet_mode.currentText() != "None":
-            self.led_mag.set_green() if ok else self.led_mag.set_red()
+        self.led_mag.set_green() if ok else self.led_mag.set_red()
 
     @Slot(bool)
-    def on_rf_connection(self, opened: bool):
-        if not opened:
-            self.led_rf.set_red()
-
-    @Slot(bool)
-    def on_mag_connection(self, opened: bool):
-        if not opened:
-            self.led_mag.set_red()
-
-    def _send_rf_cmd(self, cmd: Dict[str, Any]):
-        # Only send if worker is running and RF is enabled
-        if not (self.worker and self.worker.isRunning()):
-            self.lbl_rfctrl_status.setText("RF control: start recording first (so the port is open).")
-            return
-        self.rf_command.emit(cmd)
-
-    def _on_set_power(self):
-        self._send_rf_cmd({"kind": "set_power", "power_w": int(self.spn_power.value())})
-
-    def _on_set_match_mode(self):
-        self._send_rf_cmd({"kind": "set_match_mode", "mode": self.cmb_match.currentText()})
-
-    def _on_set_targets(self):
-        self._send_rf_cmd({
-            "kind": "set_targets",
-            "cl": float(self.spn_cl_target.value()),
-            "ct": float(self.spn_ct_target.value()),
-        })
-
-    @Slot()
-    def start_recording(self):
-        if self.worker and self.worker.isRunning():
-            return
-
-        self.rows.clear()
-        self.plot.clear()
-        self._set_live_values(None)
-
-        rf_enabled = self.chk_rf_enabled.isChecked()
-        rf_port = self.cmb_rf_port.currentText() if rf_enabled else None
-
-        mag_mode = self.cmb_magnet_mode.currentText()
-        mag_port = self.cmb_magnet_port.currentText() if mag_mode in ("LAMP", "BUMP") else None
-
-        self.worker = RecorderWorker(
-            generator_enabled=rf_enabled,
-            rf_port=rf_port,
-            magnet_mode=mag_mode,
-            magnet_port=mag_port,
-            sample_period_s=0.2
-        )
-
-        self.worker.new_row.connect(self.on_new_row)
-        self.worker.status.connect(self.set_status)
-        self.worker.finished_clean.connect(self.on_worker_finished)
-
-        self.worker.rf_connection.connect(self.on_rf_connection)
-        self.worker.magnet_connection.connect(self.on_mag_connection)
-        self.worker.rf_comm_ok.connect(self.on_rf_comm)
-        self.worker.magnet_comm_ok.connect(self.on_mag_comm)
-
-        self.worker.rf_control_status.connect(self.lbl_rfctrl_status.setText)
-
-        # connect GUI rf_command -> worker.queue_command (queued connection)
-        self.rf_command.connect(self.worker.queue_command)
-
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self._set_recording_ui(True)
-        self.set_status("Starting...")
-        self.worker.start()
-
-    @Slot()
-    def stop_recording(self):
-        if self.worker and self.worker.isRunning():
-            self.set_status("Stopping...")
-            self.worker.stop()
+    def on_recording_state(self, on: bool):
+        if on:
+            self.badge.setText("Recording")
+            self.badge.setStyleSheet("padding:2px 8px;border:1px solid #333;border-radius:6px;background:#ffe08a;")
+            self.btn_start.setEnabled(False)
+            self.btn_stop.setEnabled(True)
+            self.rows.clear()
+            self.plot.clear()
+        else:
+            self.badge.setText("Stopped")
+            self.badge.setStyleSheet("padding:2px 8px;border:1px solid #333;border-radius:6px;")
+            self.btn_start.setEnabled(True)
             self.btn_stop.setEnabled(False)
 
-    @Slot()
-    def on_worker_finished(self):
-        self.btn_start.setEnabled(True)
-        self.btn_stop.setEnabled(False)
-        self._set_recording_ui(False)
+    @Slot(str)
+    def on_match_mode_state(self, mode: str):
+        idx = self.cmb_match.findText(mode)
+        if idx >= 0 and self.cmb_match.currentIndex() != idx:
+            self.cmb_match.blockSignals(True)
+            self.cmb_match.setCurrentIndex(idx)
+            self.cmb_match.blockSignals(False)
+            self.update_rf_mode_enables(mode)
 
-    def _set_live_values(self, row: Optional[Row]):
-        def fmt(v, digits=3):
-            if v is None or (isinstance(v, float) and math.isnan(v)):
-                return "—"
-            return f"{v:.{digits}f}"
-
-        if row is None:
-            self.val_vdc.setText("—")
-            self.val_rfpeak.setText("—")
-            self.val_cl.setText("—")
-            self.val_ct.setText("—")
-            self.val_b.setText("—")
-
-            self.rb_pfwd.setText("—")
-            self.rb_prefl.setText("—")
-            self.rb_vdc.setText("—")
-            self.rb_cl.setText("—")
-            self.rb_ct.setText("—")
-        else:
-            self.val_vdc.setText(fmt(row.Vdc_V, 3))
-            self.val_rfpeak.setText(fmt(row.RFpeak_V, 3))
-            self.val_cl.setText(fmt(row.CL_permil, 1))
-            self.val_ct.setText(fmt(row.CT_permil, 1))
-            self.val_b.setText(fmt(row.B_T, 4))
-
-            self.rb_pfwd.setText(fmt(row.P_fwd_W, 2))
-            self.rb_prefl.setText(fmt(row.P_refl_W, 2))
-            self.rb_vdc.setText(fmt(row.Vdc_V, 3))
-            self.rb_cl.setText(fmt(row.CL_permil, 1))
-            self.rb_ct.setText(fmt(row.CT_permil, 1))
+    @Slot(bool)
+    def on_auto_pc_state(self, enabled: bool):
+        pass
 
     @Slot(object)
-    def on_new_row(self, row: Row):
-        self.rows.append(row)
-        self.plot.append(row)
-        self._set_live_values(row)
+    def on_telem(self, telem: Dict[str, Any]):
+        # Left live values
+        self.val_vdc.setText(fmt(telem["Vdc_V"], 3))
+        self.val_rfpeak.setText(fmt(telem["RFpeak_V"], 3))
+        self.val_cl.setText(fmt(telem["CL_permil"], 0))
+        self.val_ct.setText(fmt(telem["CT_permil"], 0))
+        self.val_b.setText(fmt(telem["B_T"], 4))
 
-    @Slot()
+        # RF readbacks
+        self.rb_pfwd.setText(fmt(telem["P_fwd_W"], 2))
+        self.rb_prefl.setText(fmt(telem["P_refl_W"], 2))
+        self.rb_vdc.setText(fmt(telem["Vdc_V"], 3))
+        self.rb_rfpeak.setText(fmt(telem["RFpeak_V"], 3))
+        self.rb_cl.setText(fmt(telem["CL_permil"], 0))
+        self.rb_ct.setText(fmt(telem["CT_permil"], 0))
+
+        # Magnet live (right panel)
+        self.lbl_r0.setText(fmt(telem["I0_A"], 3))
+        self.lbl_r2.setText(fmt(telem["I2_A"], 3))
+        self.lbl_b.setText(fmt(telem["B_T"], 4))
+
+        # Record + plot only while recording
+        if telem.get("recording", False):
+            self.plot.append(telem["elapsed_s"], telem["Vdc_V"], telem["RFpeak_V"], telem["B_T"])
+            self.rows.append(Row(
+                t_epoch=telem["t_epoch"],
+                elapsed_s=telem["elapsed_s"],
+
+                Vdc_V=telem["Vdc_V"],
+                RFpeak_V=telem["RFpeak_V"],
+                CL_permil=telem["CL_permil"],
+                CT_permil=telem["CT_permil"],
+                P_fwd_W=telem["P_fwd_W"],
+                P_refl_W=telem["P_refl_W"],
+
+                I0_A=telem["I0_A"],
+                I2_A=telem["I2_A"],
+                B_T=telem["B_T"],
+            ))
+
+    # ---------------- CSV I/O ----------------
+
     def load_csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load CSV", "", "CSV Files (*.csv)")
         if not path:
             return
         try:
             df = pd.read_csv(path)
-            required = ["elapsed_s", "B_T", "Vdc_V", "RFpeak_V", "CL_permil", "CT_permil", "P_fwd_W", "P_refl_W"]
+            required = ["elapsed_s", "Vdc_V", "RFpeak_V", "CL_permil", "CT_permil", "P_fwd_W", "P_refl_W", "I0_A", "I2_A", "B_T"]
             for c in required:
                 if c not in df.columns:
                     raise ValueError(f"Missing column: {c}")
 
-            self.rows = [Row(
-                t_epoch=float(r.get("t_epoch", math.nan)) if "t_epoch" in df.columns else math.nan,
-                elapsed_s=float(r["elapsed_s"]),
-                B_T=float(r["B_T"]),
-                Vdc_V=float(r["Vdc_V"]),
-                RFpeak_V=float(r["RFpeak_V"]),
-                CL_permil=float(r["CL_permil"]),
-                CT_permil=float(r["CT_permil"]),
-                P_fwd_W=float(r["P_fwd_W"]),
-                P_refl_W=float(r["P_refl_W"]),
-            ) for _, r in df.iterrows()]
+            self.rows.clear()
+            self.plot.clear()
 
-            self.plot.set_from_dataframe(df)
-            self._set_live_values(self.rows[-1] if self.rows else None)
-            self.set_status(f"Loaded {len(df)} rows from CSV.")
+            for _, r in df.iterrows():
+                self.rows.append(Row(
+                    t_epoch=float(r.get("t_epoch", math.nan)),
+                    elapsed_s=float(r["elapsed_s"]),
+
+                    Vdc_V=float(r["Vdc_V"]),
+                    RFpeak_V=float(r["RFpeak_V"]),
+                    CL_permil=float(r["CL_permil"]),
+                    CT_permil=float(r["CT_permil"]),
+                    P_fwd_W=float(r["P_fwd_W"]),
+                    P_refl_W=float(r["P_refl_W"]),
+
+                    I0_A=float(r["I0_A"]),
+                    I2_A=float(r["I2_A"]),
+                    B_T=float(r["B_T"]),
+                ))
+
+            for row in self.rows[-2000:]:
+                self.plot.append(row.elapsed_s, row.Vdc_V, row.RFpeak_V, row.B_T)
+
+            self.set_status_text(f"Loaded {len(self.rows)} rows from CSV.")
         except Exception as e:
             QMessageBox.critical(self, "Load error", str(e))
 
-    @Slot()
     def save_csv_as(self):
         if not self.rows:
             QMessageBox.information(self, "No data", "No data to save.")
             return
-
         path, _ = QFileDialog.getSaveFileName(self, "Save CSV As", "scan.csv", "CSV Files (*.csv)")
         if not path:
             return
-
         try:
             with open(path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=list(asdict(self.rows[0]).keys()))
                 writer.writeheader()
                 for r in self.rows:
                     writer.writerow(asdict(r))
-            self.set_status(f"Saved {len(self.rows)} rows to CSV.")
+            self.set_status_text(f"Saved {len(self.rows)} rows to CSV.")
         except Exception as e:
             QMessageBox.critical(self, "Save error", str(e))
 
 
 def main():
     app = QApplication(sys.argv)
+
+    # Icône de l'application (Windows: utilise plutôt app.ico)
+    app.setWindowIcon(QIcon("app.ico"))  # ou "icon_256.png"
+
+    # Splash screen
+    splash = QSplashScreen(QPixmap("splash_900x500.png"))
+    splash.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+    splash.show()
+    app.processEvents()
+
+    # Import ici si tu veux accélérer l'affichage du splash
     w = MainWindow()
     w.show()
+
+    splash.finish(w)
     sys.exit(app.exec())
 
 
 if __name__ == "__main__":
     main()
+
+# pyinstaller --noconsole --onedir --name PlasmaControlUB --icon app.ico main.py

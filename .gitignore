@@ -1,0 +1,10 @@
+/build/
+/dist/
+/installer/
+/.venv/
+.gitattributes
+PlasmaControlUB.iss
+app.ico
+icon_256.png
+splash_900x500.png
+/.idea/
