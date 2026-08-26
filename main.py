@@ -32,6 +32,8 @@ from PySide6.QtWidgets import (
 
 import serial
 import serial.tools.list_ports
+import threading
+
 
 from PySide6.QtWidgets import QSplashScreen
 from PySide6.QtGui import QPixmap, QIcon
@@ -49,8 +51,8 @@ from pyfirmata import Arduino, util
 # --------------------------
 
 def list_com_ports() -> List[str]:
-    ports = [p.device for p in serial.tools.list_ports.comports()]
-    return ports if ports else ["COM1", "COM2", "COM3", "COM4"]
+    return [p.device for p in serial.tools.list_ports.comports()]
+
 
 def is_nan(x) -> bool:
     return isinstance(x, float) and math.isnan(x)
@@ -127,14 +129,23 @@ class LampMagnetController:
         self.terminator = b"\r"
 
     def open(self):
-        self.ser = serial.Serial(
-            self.port,
-            self.baud,
-            timeout=self.timeout,
-            stopbits=serial.STOPBITS_TWO
-        )
-        # Optional: read version to validate comm
-        _ = self.version()
+        try:
+            self.ser = serial.Serial(
+                self.port,
+                self.baud,
+                timeout=self.timeout,
+                stopbits=serial.STOPBITS_TWO
+            )
+            # Optional: read version to validate comm
+            _ = self.version()
+        except Exception:
+            if self.ser:
+                try:
+                    self.ser.close()
+                except Exception:
+                    pass
+            self.ser = None
+            raise
 
     def close(self):
         try:
@@ -209,7 +220,7 @@ class LampMagnetController:
 
 class BumpMagnetController:
     """
-    BUMP: read magnetic field only via Arduino UNO A0 using StandardFirmata.
+    BUMP: read A0 voltage streamed by Arduino sketch over Serial.
 
     Calibration (from you):
       Icoil = (V_A0 - 2.462) / 0.06365
@@ -217,9 +228,7 @@ class BumpMagnetController:
     """
     def __init__(self, port: str):
         self.port = port
-        self.board = None
-        self.it = None
-        self.a0 = None
+        self.ser: Optional[serial.Serial] = None
 
         self.v_offset = 2.462
         self.v_to_i = 0.06365
@@ -227,51 +236,38 @@ class BumpMagnetController:
         self.b_offset = 0.0037
 
     def open(self):
-        last_err = None
-        for _ in range(3):
-            try:
-                self.board = Arduino(self.port)
-                self.it = util.Iterator(self.board)
-                self.it.start()
-                self.a0 = self.board.get_pin("a:0:i")
-                time.sleep(0.25)
-                return
-            except Exception as e:
-                last_err = e
-                try:
-                    if self.board:
-                        self.board.exit()
-                except Exception:
-                    pass
-                self.board = None
-                self.it = None
-                self.a0 = None
-                time.sleep(0.40)
-        raise last_err
+        # Important: opening the port resets the Arduino
+        self.ser = serial.Serial(self.port, 115200, timeout=1)
+        time.sleep(2.0)
+        # clear any boot garbage
+        try:
+            self.ser.reset_input_buffer()
+        except Exception:
+            pass
 
     def close(self):
         try:
-            if self.board:
-                try:
-                    self.board.exit()
-                except Exception:
-                    pass
+            if self.ser:
+                self.ser.close()
         finally:
-            self.board = None
-            self.it = None
-            self.a0 = None
-            time.sleep(0.25)
+            self.ser = None
+            time.sleep(0.2)
 
     def read_B_T(self) -> float:
-        if not self.a0:
+        if not self.ser:
             return math.nan
-        val = self.a0.read()  # None or 0..1
-        if val is None:
+        try:
+            line = self.ser.readline().decode("ascii", errors="ignore").strip()
+            if not line:
+                return math.nan
+            v = float(line)
+
+            icoil = (v - self.v_offset) / self.v_to_i
+            b = icoil * self.i_to_b + self.b_offset
+            return b
+        except Exception:
             return math.nan
-        v = float(val) * 5.0
-        icoil = (v - self.v_offset) / self.v_to_i
-        b = icoil * self.i_to_b + self.b_offset
-        return b
+
 
 
 # --------------------------
@@ -294,9 +290,19 @@ class RFGenerator1356:
         self.timeout = timeout
         self.addr_mb = addr_mb
         self.ser: Optional[serial.Serial] = None
+        self._io_lock = threading.Lock()
 
     def open(self):
-        self.ser = serial.Serial(self.port, self.baud, timeout=self.timeout)
+        try:
+            self.ser = serial.Serial(self.port, self.baud, timeout=self.timeout)
+        except Exception:
+            if self.ser:
+                try:
+                    self.ser.close()
+                except Exception:
+                    pass
+            self.ser = None
+            raise
 
     def close(self):
         try:
@@ -317,19 +323,21 @@ class RFGenerator1356:
     def _txrx_u16(self, addr: int, func: int, data: int = 0, read_n: int = 5) -> float:
         if not self.ser:
             return math.nan
-        self.ser.reset_input_buffer()
-        self.ser.write(self._frame(addr, func, data))
-        resp = self.ser.read(read_n)
-        if len(resp) < 4:
-            resp += self.ser.read_all()
-        if len(resp) >= 4:
-            return (resp[2] << 8) | resp[3]
-        return math.nan
+        with self._io_lock:
+            self.ser.reset_input_buffer()
+            self.ser.write(self._frame(addr, func, data))
+            resp = self.ser.read(read_n)
+            if len(resp) < 4:
+                resp += self.ser.read_all()
+            if len(resp) >= 4:
+                return (resp[2] << 8) | resp[3]
+            return math.nan
 
     def _write_u16(self, addr: int, func: int, data: int):
         if not self.ser:
             return
-        self.ser.write(self._frame(addr, func, int(data)))
+        with self._io_lock:
+            self.ser.write(self._frame(addr, func, int(data)))
 
     # reads
     def read_forward_power_W(self) -> float:
@@ -368,7 +376,9 @@ class RFGenerator1356:
         ct = max(0, min(int(ct_permil), 1000))
         cl = max(0, min(int(cl_permil), 1000))
         self._write_u16(self.addr_mb, 0x45, ct)
+        time.sleep(0.25)
         self._write_u16(self.addr_mb, 0x46, cl)
+        time.sleep(0.25)
 
 
 # --------------------------
@@ -567,6 +577,7 @@ class DeviceManagerWorker(QThread):
             self.auto_pc_state.emit(True)
 
             ct = self.rf.read_ct_permil()
+            time.sleep(0.05)
             cl = self.rf.read_cl_permil()
             if not is_nan(ct):
                 self._auto_ct = int(ct)
@@ -588,6 +599,7 @@ class DeviceManagerWorker(QThread):
             return
 
         ct = self.rf.read_ct_permil()
+        time.sleep(0.05)
         cl = self.rf.read_cl_permil()
         if not is_nan(ct):
             self._auto_ct = int(ct)
@@ -596,11 +608,13 @@ class DeviceManagerWorker(QThread):
 
         best_pr = pr0
         best_ct = self._auto_ct
+        time.sleep(0.05)
         best_cl = self._auto_cl
         step = int(self.auto_step)
 
         def try_set(ct_try, cl_try):
             ct_try = max(0, min(int(ct_try), 1000))
+            time.sleep(0.05)
             cl_try = max(0, min(int(cl_try), 1000))
             self.rf.set_ct_cl(ct_try, cl_try)
             time.sleep(0.10)
@@ -658,7 +672,7 @@ class DeviceManagerWorker(QThread):
                     self._connect_mag(mode=cmd["mode"], port=cmd.get("port"))
                 except Exception as e:
                     self.status.emit(f"Magnet connect failed ({type(e).__name__}): {e}")
-
+                    self.status.emit(f"Magnet connect failed ({type(e).__name__}): {repr(e)}")
             elif kind == "disconnect_mag":
                 self._disconnect_mag()
 
@@ -778,7 +792,9 @@ class DeviceManagerWorker(QThread):
             if self.rf:
                 try:
                     Vdc = self.rf.read_vdc_V()
+                    time.sleep(0.2)
                     RFpeak = self.rf.read_rfpeak_V()
+                    time.sleep(0.2)
                     CL = self.rf.read_cl_permil()
                     CT = self.rf.read_ct_permil()
                     Pfwd = self.rf.read_forward_power_W()
@@ -935,7 +951,7 @@ class MainWindow(QMainWindow):
 
         # 3-column splitter: left controls, center plot, right magnet panel
         splitter = QSplitter(Qt.Horizontal)
-        splitter.setHandleWidth(8)
+        splitter.setHandleWidth(8)p
 
         # ---------------- LEFT (scroll) ----------------
         left_container = QWidget()
@@ -965,6 +981,9 @@ class MainWindow(QMainWindow):
         self.cmb_rf_port = QComboBox()
         self.cmb_rf_port.addItems(list_com_ports())
         rf_port_row.addWidget(self.cmb_rf_port)
+
+        self.btn_refresh_ports = QPushButton("Refresh")
+        rf_port_row.addWidget(self.btn_refresh_ports)
 
         mb_row = QHBoxLayout()
         mb_row.addWidget(QLabel("Matchbox addr (hex):"))
@@ -1150,6 +1169,11 @@ class MainWindow(QMainWindow):
         self.cmb_mag_port.addItems(list_com_ports())
         mag_port_row.addWidget(self.cmb_mag_port)
 
+        # reuse the same refresh button already created on RF side if you want only one,
+        # or create a second one here. I'll show a second one:
+        self.btn_refresh_ports2 = QPushButton("Refresh")
+        mag_port_row.addWidget(self.btn_refresh_ports2)
+
         mag_layout.addLayout(mag_top)
         mag_layout.addLayout(mag_mode_row)
         mag_layout.addLayout(mag_port_row)
@@ -1263,6 +1287,8 @@ class MainWindow(QMainWindow):
         self.btn_auto_apply.clicked.connect(self.apply_auto_params)
         self.btn_auto_start.clicked.connect(lambda: self.cmd.emit({"kind": "auto_pc_start"}))
         self.btn_auto_stop.clicked.connect(lambda: self.cmd.emit({"kind": "auto_pc_stop"}))
+        self.btn_refresh_ports.clicked.connect(self.refresh_ports)
+        self.btn_refresh_ports2.clicked.connect(self.refresh_ports)
 
         # Wire UI actions (Recording)
         self.btn_start.clicked.connect(lambda: self.cmd.emit({"kind": "start_recording"}))
@@ -1295,6 +1321,10 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         try:
+            # Force disconnect to release ports before closing
+            self.cmd.emit({"kind": "disconnect_rf"})
+            self.cmd.emit({"kind": "disconnect_mag"})
+            time.sleep(0.5)
             self.worker.stop()
             self.worker.wait(2000)
         except Exception:
@@ -1339,6 +1369,25 @@ class MainWindow(QMainWindow):
             self.btn_hold, self.btn_goto_set, self.btn_goto_zero
         ):
             w.setEnabled(lamp)
+
+    def refresh_ports(self):
+        ports = list_com_ports()  # or list_com_ports_verbose()
+
+        self.cmb_rf_port.blockSignals(True)
+        self.cmb_mag_port.blockSignals(True)
+
+        self.cmb_rf_port.clear()
+        self.cmb_mag_port.clear()
+
+        if ports:
+            self.cmb_rf_port.addItems(ports)
+            self.cmb_mag_port.addItems(ports)
+            self.set_status_text(f"Ports refreshed: {', '.join([p.split(' — ')[0] for p in ports])}")
+        else:
+            self.set_status_text("Ports refreshed: none detected")
+
+        self.cmb_rf_port.blockSignals(False)
+        self.cmb_mag_port.blockSignals(False)
 
     # ---------------- Connect actions with real COM-conflict logic ----------------
 
