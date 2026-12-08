@@ -27,3 +27,18 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 - Serial port conflict between RF and magnet connections
+
+---
+
+## [Unreleased]
+### Added
+- "Communication timing" panel: user-adjustable poll period, RF command gap and
+  LAMP magnet command gap, saved between sessions
+- Measured telemetry cycle time shown live
+
+### Changed
+- Spacing between RF generator/matchbox commands is now enforced uniformly by the
+  RF command gap (replaces the scattered hard-coded 0.2 s / 0.05 s pauses)
+
+### Fixed
+- Syntax error in main window setup (`setHandleWidth(8)p`)

@@ -22,7 +22,7 @@ from typing import Optional, List, Dict, Any, Tuple
 
 import pandas as pd
 
-from PySide6.QtCore import Qt, QThread, Signal, Slot
+from PySide6.QtCore import Qt, QThread, Signal, Slot, QSettings
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QSplitter, QScrollArea, QFrame,
     QVBoxLayout, QHBoxLayout, QGroupBox, QLabel, QPushButton, QComboBox,
@@ -61,6 +61,24 @@ def fmt(v, digits=3):
     if v is None or is_nan(v):
         return "—"
     return f"{v:.{digits}f}"
+
+
+class CommGap:
+    """
+    Enforces a minimum time between consecutive serial commands to one device.
+    The gap is measured from the previous command, so any settle delay already
+    spent in between counts towards it.
+    """
+    def __init__(self, gap_s: float = 0.0):
+        self.gap_s = max(0.0, float(gap_s))
+        self._last = 0.0
+
+    def wait(self):
+        if self.gap_s > 0.0:
+            remaining = self.gap_s - (time.time() - self._last)
+            if remaining > 0.0:
+                time.sleep(remaining)
+        self._last = time.time()
 
 
 # --------------------------
@@ -121,12 +139,13 @@ class LampMagnetController:
     """
     B_PER_AMP_T = 0.032458  # B[T] = I[A] * 0.032458 (you requested using R0)
 
-    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.10):
+    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.10, cmd_gap_s: float = 0.0):
         self.port = port
         self.baud = baud
         self.timeout = timeout
         self.ser: Optional[serial.Serial] = None
         self.terminator = b"\r"
+        self.gap = CommGap(cmd_gap_s)
 
     def open(self):
         try:
@@ -157,6 +176,7 @@ class LampMagnetController:
 
     def _writeline(self, s: str):
         if self.ser:
+            self.gap.wait()
             self.ser.write(s.encode("ascii") + self.terminator)
 
     def _readline(self) -> str:
@@ -284,13 +304,15 @@ class RFGenerator1356:
 
     ADDR_GEN = 0x00
 
-    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.05, addr_mb: int = 0x01):
+    def __init__(self, port: str, baud: int = 9600, timeout: float = 0.05, addr_mb: int = 0x01,
+                 cmd_gap_s: float = 0.20):
         self.port = port
         self.baud = baud
         self.timeout = timeout
         self.addr_mb = addr_mb
         self.ser: Optional[serial.Serial] = None
         self._io_lock = threading.Lock()
+        self.gap = CommGap(cmd_gap_s)
 
     def open(self):
         try:
@@ -324,6 +346,7 @@ class RFGenerator1356:
         if not self.ser:
             return math.nan
         with self._io_lock:
+            self.gap.wait()
             self.ser.reset_input_buffer()
             self.ser.write(self._frame(addr, func, data))
             resp = self.ser.read(read_n)
@@ -337,6 +360,7 @@ class RFGenerator1356:
         if not self.ser:
             return
         with self._io_lock:
+            self.gap.wait()
             self.ser.write(self._frame(addr, func, int(data)))
 
     # reads
@@ -398,9 +422,11 @@ class DeviceManagerWorker(QThread):
     rf_connected = Signal(bool, str)
     mag_connected = Signal(bool, str)
 
-    def __init__(self, poll_period_s: float = 0.2):
+    def __init__(self, poll_period_s: float = 0.2, rf_gap_s: float = 0.20, mag_gap_s: float = 0.0):
         super().__init__()
         self.poll_period_s = poll_period_s
+        self.rf_gap_s = rf_gap_s     # minimum time between commands to the RF generator/matchbox
+        self.mag_gap_s = mag_gap_s   # minimum time between commands to the LAMP magnet
         self._running = True
 
         self.rf: Optional[RFGenerator1356] = None
@@ -480,7 +506,7 @@ class DeviceManagerWorker(QThread):
 
     def _connect_rf(self, port: str, addr_mb: int):
         self._disconnect_rf()
-        self.rf = RFGenerator1356(port=port, addr_mb=addr_mb)
+        self.rf = RFGenerator1356(port=port, addr_mb=addr_mb, cmd_gap_s=self.rf_gap_s)
         self.rf.open()
         self._rf_port_connected = port
         self.rf_connected.emit(True, port)
@@ -524,7 +550,7 @@ class DeviceManagerWorker(QThread):
             raise ValueError("Magnet port not set")
 
         if mode == "LAMP":
-            self.mag_lamp = LampMagnetController(port)
+            self.mag_lamp = LampMagnetController(port, cmd_gap_s=self.mag_gap_s)
             self.mag_lamp.open()
             # Default state is Local & Locked on many setups; do not force any state here.
             # We only verify comm.
@@ -577,7 +603,6 @@ class DeviceManagerWorker(QThread):
             self.auto_pc_state.emit(True)
 
             ct = self.rf.read_ct_permil()
-            time.sleep(0.05)
             cl = self.rf.read_cl_permil()
             if not is_nan(ct):
                 self._auto_ct = int(ct)
@@ -599,7 +624,6 @@ class DeviceManagerWorker(QThread):
             return
 
         ct = self.rf.read_ct_permil()
-        time.sleep(0.05)
         cl = self.rf.read_cl_permil()
         if not is_nan(ct):
             self._auto_ct = int(ct)
@@ -608,16 +632,14 @@ class DeviceManagerWorker(QThread):
 
         best_pr = pr0
         best_ct = self._auto_ct
-        time.sleep(0.05)
         best_cl = self._auto_cl
         step = int(self.auto_step)
 
         def try_set(ct_try, cl_try):
             ct_try = max(0, min(int(ct_try), 1000))
-            time.sleep(0.05)
             cl_try = max(0, min(int(cl_try), 1000))
             self.rf.set_ct_cl(ct_try, cl_try)
-            time.sleep(0.10)
+            time.sleep(0.10)  # let the matchbox settle before measuring
             pr = self.rf.read_reflected_power_W()
             return pr, ct_try, cl_try
 
@@ -717,6 +739,20 @@ class DeviceManagerWorker(QThread):
                 self.auto_interval = float(cmd.get("interval", self.auto_interval))
                 self.status.emit(f"Auto(Computer) params: step={self.auto_step} ‰, interval={self.auto_interval:.2f}s")
 
+            # Communication timing
+            elif kind == "set_timing":
+                self.poll_period_s = max(0.0, float(cmd.get("poll_s", self.poll_period_s)))
+                self.rf_gap_s = max(0.0, float(cmd.get("rf_gap_s", self.rf_gap_s)))
+                self.mag_gap_s = max(0.0, float(cmd.get("mag_gap_s", self.mag_gap_s)))
+                if self.rf:
+                    self.rf.gap.gap_s = self.rf_gap_s
+                if self.mag_lamp:
+                    self.mag_lamp.gap.gap_s = self.mag_gap_s
+                self.status.emit(
+                    f"Timing set: poll={self.poll_period_s:.2f}s, "
+                    f"RF gap={self.rf_gap_s:.2f}s, magnet gap={self.mag_gap_s:.2f}s"
+                )
+
             # Magnet (LAMP) controls
             elif kind == "mag_control_state":
                 # only valid for LAMP
@@ -784,17 +820,17 @@ class DeviceManagerWorker(QThread):
             if dt < self.poll_period_s:
                 time.sleep(max(0.0, self.poll_period_s - dt))
                 t = time.time()
+            cycle_s = t - last  # actual time between telemetry samples
             last = t
 
             # ---- RF telemetry ----
+            # Spacing between commands is enforced by self.rf.gap (user-set "RF command gap").
             Vdc = RFpeak = CL = CT = math.nan
             Pfwd = Prefl = math.nan
             if self.rf:
                 try:
                     Vdc = self.rf.read_vdc_V()
-                    time.sleep(0.2)
                     RFpeak = self.rf.read_rfpeak_V()
-                    time.sleep(0.2)
                     CL = self.rf.read_cl_permil()
                     CT = self.rf.read_ct_permil()
                     Pfwd = self.rf.read_forward_power_W()
@@ -831,6 +867,7 @@ class DeviceManagerWorker(QThread):
             self.telemetry.emit({
                 "t_epoch": t,
                 "elapsed_s": elapsed,
+                "cycle_s": cycle_s,
 
                 "Vdc_V": Vdc,
                 "RFpeak_V": RFpeak,
@@ -951,7 +988,7 @@ class MainWindow(QMainWindow):
 
         # 3-column splitter: left controls, center plot, right magnet panel
         splitter = QSplitter(Qt.Horizontal)
-        splitter.setHandleWidth(8)p
+        splitter.setHandleWidth(8)
 
         # ---------------- LEFT (scroll) ----------------
         left_container = QWidget()
@@ -1091,6 +1128,49 @@ class MainWindow(QMainWindow):
         rfctrl_l.addLayout(rb)
         rfctrl_l.addWidget(self.lbl_left_status)
 
+        # Communication timing (saved between sessions)
+        self.settings = QSettings("PlasmaControlUB", "PlasmaControlUB")
+        poll_s = float(self.settings.value("timing/poll_s", 0.20))
+        rf_gap_s = float(self.settings.value("timing/rf_gap_s", 0.20))
+        mag_gap_s = float(self.settings.value("timing/mag_gap_s", 0.0))
+
+        timing = QGroupBox("Communication timing")
+        timing_g = QGridLayout(timing)
+
+        timing_g.addWidget(QLabel("Poll period [s]:"), 0, 0)
+        self.spn_poll = QDoubleSpinBox()
+        self.spn_poll.setRange(0.05, 10.0)
+        self.spn_poll.setDecimals(2)
+        self.spn_poll.setSingleStep(0.05)
+        self.spn_poll.setValue(poll_s)
+        self.spn_poll.setToolTip("Minimum time between two telemetry cycles.")
+        timing_g.addWidget(self.spn_poll, 0, 1)
+
+        timing_g.addWidget(QLabel("RF command gap [s]:"), 1, 0)
+        self.spn_rf_gap = QDoubleSpinBox()
+        self.spn_rf_gap.setRange(0.0, 2.0)
+        self.spn_rf_gap.setDecimals(2)
+        self.spn_rf_gap.setSingleStep(0.05)
+        self.spn_rf_gap.setValue(rf_gap_s)
+        self.spn_rf_gap.setToolTip("Minimum time between two commands sent to the RF generator / matchbox.")
+        timing_g.addWidget(self.spn_rf_gap, 1, 1)
+
+        timing_g.addWidget(QLabel("Magnet command gap [s]:"), 2, 0)
+        self.spn_mag_gap = QDoubleSpinBox()
+        self.spn_mag_gap.setRange(0.0, 2.0)
+        self.spn_mag_gap.setDecimals(2)
+        self.spn_mag_gap.setSingleStep(0.05)
+        self.spn_mag_gap.setValue(mag_gap_s)
+        self.spn_mag_gap.setToolTip("Minimum time between two commands sent to the LAMP magnet (BUMP streams, not affected).")
+        timing_g.addWidget(self.spn_mag_gap, 2, 1)
+
+        self.btn_apply_timing = QPushButton("Apply timing")
+        timing_g.addWidget(self.btn_apply_timing, 3, 0, 1, 2)
+
+        timing_g.addWidget(QLabel("Measured cycle [s]:"), 4, 0)
+        self.lbl_cycle = QLabel("—")
+        timing_g.addWidget(self.lbl_cycle, 4, 1)
+
         # Recording Panel
         rec_group = QGroupBox("Recording")
         rec_layout = QVBoxLayout(rec_group)
@@ -1133,6 +1213,7 @@ class MainWindow(QMainWindow):
 
         left_layout.addWidget(rf_group)
         left_layout.addWidget(rfctrl)
+        left_layout.addWidget(timing)
         left_layout.addWidget(rec_group)
         left_layout.addWidget(live)
         left_layout.addStretch(1)
@@ -1263,7 +1344,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(splitter)
 
         # Worker
-        self.worker = DeviceManagerWorker(poll_period_s=0.2)
+        self.worker = DeviceManagerWorker(poll_period_s=poll_s, rf_gap_s=rf_gap_s, mag_gap_s=mag_gap_s)
         self.cmd.connect(self.worker.queue_command)
         self.worker.telemetry.connect(self.on_telem)
         self.worker.status.connect(self.set_status_text)
@@ -1289,6 +1370,7 @@ class MainWindow(QMainWindow):
         self.btn_auto_stop.clicked.connect(lambda: self.cmd.emit({"kind": "auto_pc_stop"}))
         self.btn_refresh_ports.clicked.connect(self.refresh_ports)
         self.btn_refresh_ports2.clicked.connect(self.refresh_ports)
+        self.btn_apply_timing.clicked.connect(self.apply_timing)
 
         # Wire UI actions (Recording)
         self.btn_start.clicked.connect(lambda: self.cmd.emit({"kind": "start_recording"}))
@@ -1436,6 +1518,17 @@ class MainWindow(QMainWindow):
         self.cmd.emit({"kind": "auto_pc_params", "step": int(self.spn_auto_step.value()),
                        "interval": float(self.spn_auto_interval.value())})
 
+    # ---------------- Communication timing ----------------
+
+    def apply_timing(self):
+        poll_s = float(self.spn_poll.value())
+        rf_gap_s = float(self.spn_rf_gap.value())
+        mag_gap_s = float(self.spn_mag_gap.value())
+        self.settings.setValue("timing/poll_s", poll_s)
+        self.settings.setValue("timing/rf_gap_s", rf_gap_s)
+        self.settings.setValue("timing/mag_gap_s", mag_gap_s)
+        self.cmd.emit({"kind": "set_timing", "poll_s": poll_s, "rf_gap_s": rf_gap_s, "mag_gap_s": mag_gap_s})
+
     # ---------------- Magnet commands ----------------
 
     def apply_mag_control_state(self):
@@ -1503,6 +1596,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def on_telem(self, telem: Dict[str, Any]):
+        self.lbl_cycle.setText(fmt(telem.get("cycle_s", math.nan), 2))
+
         # Left live values
         self.val_vdc.setText(fmt(telem["Vdc_V"], 3))
         self.val_rfpeak.setText(fmt(telem["RFpeak_V"], 3))
