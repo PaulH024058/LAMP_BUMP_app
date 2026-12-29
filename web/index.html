@@ -22,7 +22,7 @@
   <button id="btn-rf-off" class="stop" disabled>RF OFF</button>
 </header>
 
-<div id="sim-banner" class="banner sim" hidden>Simulation: no instrument is connected and all values are invented.</div>
+<div id="sim-banner" class="banner sim" hidden>Simulation: no instrument is connected and all values are invented. <button id="btn-quench" hidden>Simulate a quench</button></div>
 <div id="alert" class="banner alert" role="alert" hidden><span id="alert-text"></span><button id="alert-close">Dismiss</button></div>
 <div id="recover" class="banner" hidden><span id="recover-text"></span><button id="btn-recover">Restore</button><button id="btn-forget">Discard</button></div>
 
@@ -99,6 +99,18 @@
       <div class="row"><label class="grow" for="mag-mode">Type</label><select id="mag-mode"><option value="LAMP">LAMP (IPS120-10)</option><option value="BUMP">BUMP (Arduino)</option></select></div>
       <div class="row"><span class="grow port" id="mag-port">No port chosen</span><button id="btn-mag-port">Choose port…</button></div>
       <div class="row split"><button id="btn-mag-connect">Connect</button><button id="btn-mag-disconnect" disabled>Disconnect</button></div>
+    </section>
+
+    <section id="mag-status" hidden>
+      <h2>LAMP status <span id="st-system" class="state">—</span></h2>
+      <dl class="status">
+        <dt>Activity</dt><dd id="st-activity">—</dd>
+        <dt>Sweep</dt><dd id="st-sweep">—</dd>
+        <dt>Control</dt><dd id="st-control">—</dd>
+        <dt>Limits</dt><dd id="st-limits">—</dd>
+        <dt>Switch heater</dt><dd id="st-heater">—</dd>
+      </dl>
+      <p class="note" id="st-hint" hidden></p>
     </section>
 
     <fieldset id="lamp-controls" disabled>

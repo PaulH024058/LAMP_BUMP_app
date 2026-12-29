@@ -142,6 +142,11 @@ export class LampMagnet {
   /** Sweep rate set in the power supply [A/min], also when set on its front panel. */
   async readSweepRate() { return parseNumber((await this.ask("R6")).slice(1)); }
 
+  /** Current at the last quench or voltage limit [A]. */
+  async readTripA() { return parseNumber((await this.ask("R17")).slice(1)); }
+  /** Raw reply to "examine status". Read-only; see decodeLampStatus. */
+  readStatus() { return this.ask("X"); }
+
   static MAX_SWEEP = 25; // A/min
   static MAX_SWEEP_HIGH = 20; // A/min above HIGH_CURRENT_A
   static HIGH_CURRENT_A = 10;
@@ -150,6 +155,37 @@ export class LampMagnet {
   static maxSweepRate(r2A) {
     return Math.abs(r2A) > LampMagnet.HIGH_CURRENT_A ? LampMagnet.MAX_SWEEP_HIGH : LampMagnet.MAX_SWEEP;
   }
+}
+
+const flags = (n, names) => Object.entries(names).filter(([bit]) => n & bit).map(([, name]) => name);
+
+/**
+ * Decodes "XmnAnCnHnMmnPmn" (IPS120-10 handbook, section 6.1), or returns null.
+ * P is left out: the handbook says to ignore it on this model.
+ */
+export function decodeLampStatus(reply) {
+  const m = /^X(\d)(\d)A(\d)C(\d)H(\d)M(\d)(\d)P\d\d$/.exec(reply);
+  if (!m) return null;
+  const [sys, lim, a, c, h, mode, sweep] = m.slice(1).map(Number);
+  return {
+    quenched: (sys & 1) !== 0,
+    system: flags(sys, { 1: "Quenched", 2: "Overheated", 4: "Warming up", 8: "Fault" }),
+    limits: flags(lim, {
+      1: "Positive voltage limit", 2: "Negative voltage limit",
+      4: "Outside negative current limit", 8: "Outside positive current limit",
+    }),
+    clamped: a === 4,
+    activity: { 0: "Hold", 1: "To setpoint", 2: "To zero", 4: "Clamped" }[a] ?? `Unknown (${a})`,
+    remote: c === 1 || c === 3,
+    control: ["Local & Locked", "Remote & Locked", "Local & Unlocked", "Remote & Unlocked"][c] ?? "Auto-run-down",
+    heaterFault: h === 5,
+    switchClosed: h === 0 || h === 2,
+    heater: {
+      0: "Off, magnet at zero", 1: "On", 2: "Off, magnet at field", 5: "Heater fault", 8: "No switch fitted",
+    }[h] ?? `Unknown (${h})`,
+    sweep: ["At rest", "Sweeping", "Sweep limiting", "Sweeping, limited by the supply"][sweep] ?? `Unknown (${sweep})`,
+    profile: mode & 4 ? "slow" : "fast",
+  };
 }
 
 /** Arduino streaming the A0 voltage, one ASCII line every 100 ms. */

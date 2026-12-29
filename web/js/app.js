@@ -137,6 +137,8 @@ function refresh() {
   const lamp = connected.mag && $("mag-mode").value === "LAMP";
   $("lamp-controls").disabled = !lamp;
   $("btn-hold").disabled = !lamp;
+  $("mag-status").hidden = !lamp;
+  $("btn-quench").hidden = !(lamp && $("sim").checked);
   $("mag-mode").disabled = connected.mag || connecting.mag;
   $("btn-start").disabled = recording;
   $("btn-stop").disabled = !recording;
@@ -228,6 +230,7 @@ on("btn-goto-zero", () => mgr.send({ kind: "mag_activity", a: 2 }));
 
 $("match").addEventListener("change", refresh);
 $("sim").addEventListener("change", refresh);
+on("btn-quench", () => mgr.lamp?.link.quench?.());
 on("alert-close", () => { $("alert").hidden = true; });
 
 // ---------- setpoint unit ----------
@@ -289,11 +292,12 @@ listen("history", (event) => {
   storeDo(() => store.add({ event }));
   plot.redraw();
 });
-listen("telemetry", ({ row, cycleS, recorded, rfOk, magOk }) => {
+listen("telemetry", ({ row, cycleS, magStatus, recorded, rfOk, magOk }) => {
   for (const [key, , digits] of READOUTS) readout[key].textContent = fmt(row[key], digits);
   $("cycle").textContent = cycleS.toFixed(2);
   led("rf", rfOk);
   led("mag", magOk);
+  showMagStatus(magStatus);
   if (!recorded) return;
   rows.push(row);
   unsaved = true;
@@ -306,7 +310,27 @@ function setConnected(which, ok) {
   connected[which] = ok;
   connecting[which] = false;
   if (!ok) led(which, false);
+  if (which === "mag") showMagStatus(null);
   refresh();
+}
+
+function showMagStatus(s) {
+  const set = (id, text, warn = false) => {
+    $(`st-${id}`).textContent = text;
+    $(`st-${id}`).classList.toggle(id === "system" ? "bad" : "warn", warn);
+  };
+  set("system", s ? s.system.join(", ") || "Normal" : "—", !!s?.system.length);
+  set("activity", s?.activity ?? "—", !!s?.clamped);
+  set("sweep", s?.sweep ?? "—");
+  set("control", s?.control ?? "—", !!s && !s.remote);
+  set("limits", s ? s.limits.join(", ") || "None" : "—", !!s?.limits.length);
+  set("heater", s?.heater ?? "—", !!s?.heaterFault);
+  const hints = [];
+  if (s && !s.remote) hints.push("In local control the magnet refuses commands. Apply C3 to take control.");
+  if (s?.clamped) hints.push("While clamped, Go to setpoint and Go to zero are ignored. Use Hold first.");
+  if (s?.switchClosed) hints.push("The persistent switch is closed: R0 and B describe the power supply, not the field in the magnet.");
+  $("st-hint").textContent = hints.join(" ");
+  $("st-hint").hidden = !hints.length;
 }
 
 function led(which, ok) {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DeviceManager } from "../web/js/manager.js";
-import { RFGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber } from "../web/js/devices.js";
+import { RFGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber, decodeLampStatus } from "../web/js/devices.js";
 import { SerialLink } from "../web/js/links.js";
 import { SimRF, SimLamp, SimBump } from "../web/js/sim.js";
 import { sleep } from "../web/js/timers.js";
@@ -133,13 +133,14 @@ test("LAMP: exact commands, refusals are reported, field comes from R0", () => w
   await until(() => m.messages.some((s) => s.includes("REFUSED")));
   link.log.length = 0;
   m.send({ kind: "mag_control_state", c: 3 });
+  link.state.activity = 0;
   m.send({ kind: "mag_setpoint", i_set_A: 0.01 });
   m.send({ kind: "mag_sweeprate", s_Amin: 24 });
   m.send({ kind: "mag_polarity", p: 4 });
   m.send({ kind: "mag_activity", a: 1 });
   await until(() => link.state.i === 0.01);
-  assert.deepEqual(link.log.filter((c) => c[0] !== "R"), ["C3", "I0.010", "S24", "P4", "A1"]);
-  await until(() => m.telemetry.at(-1).row.I0_A === 0.01);
+  assert.deepEqual(link.log.filter((c) => !"RX".includes(c[0])), ["C3", "I0.010", "S24", "P4", "A1"]);
+  await until(() => m.telemetry.at(-1)?.row.I0_A === 0.01);
   assert.equal(m.telemetry.at(-1).row.B_T, 0.01 * LampMagnet.B_PER_AMP_T);
 }));
 
@@ -171,6 +172,16 @@ test("Hold wins over a waiting Go to setpoint", () => withManager({ magGapS: 0.0
   await until(() => link.log.includes("A0"));
   await sleep(200);
   assert.ok(!link.log.includes("A1"));
+}));
+
+test("C3, Hold, Go to setpoint clicked quickly work from power-up", () => withManager({ magGapS: 0.02 }, async (m) => {
+  const link = await connectLamp(m); // local and clamped
+  await sleep(60); // in the middle of a cycle
+  m.send({ kind: "mag_control_state", c: 3 });
+  m.send({ kind: "mag_activity", a: 0 });
+  m.send({ kind: "mag_activity", a: 1 });
+  await until(() => link.state.activity === 1);
+  assert.deepEqual(link.log.filter((c) => "CA".includes(c[0])), ["A0", "C3", "A0", "A1"]);
 }));
 
 test("a late magnet reply is not taken for the next one", async () => {
@@ -318,6 +329,52 @@ test("history: settings at the start, then each command with its time", () => wi
   assert.equal(history[2].text, "Manual CT/CL set: CT=400 permil, CL=300 permil");
   assert.match(history[3].text, /REFUSED/);
   assert.ok(history.every((h, i) => h.t >= 0 && (i === 0 || h.t >= history[i - 1].t)));
+}));
+
+test("status: every field of the handbook", () => {
+  const s = decodeLampStatus("X00A1C3H1M11P03");
+  assert.deepEqual([s.system, s.limits, s.activity, s.control, s.heater, s.sweep, s.remote, s.clamped, s.switchClosed],
+    [[], [], "To setpoint", "Remote & Unlocked", "On", "Sweeping", true, false, false]);
+  const q = decodeLampStatus("X12A4C2H2M40P00");
+  assert.ok(q.quenched && q.clamped && q.switchClosed && !q.remote);
+  assert.deepEqual([q.system, q.limits, q.profile, q.sweep], [["Quenched"], ["Negative voltage limit"], "slow", "At rest"]);
+  assert.deepEqual(decodeLampStatus("X48A0C5H5M02P00").system, ["Warming up"]);
+  assert.deepEqual(decodeLampStatus("X48A0C5H5M02P00").limits, ["Outside positive current limit"]);
+  assert.equal(decodeLampStatus("X48A0C5H5M02P00").control, "Auto-run-down");
+  assert.ok(decodeLampStatus("X80A0C1H5M03P00").heaterFault);
+  for (const bad of ["", "X", "?X", "R+1.0", "X00A1C3H1M11", "X00A1C3H1M11P031"]) assert.equal(decodeLampStatus(bad), null);
+});
+
+test("quench alarm: raised once with the trip current, logged, and cleared", () => withManager({}, async (m) => {
+  const warnings = [];
+  const history = [];
+  m.addEventListener("warning", (e) => warnings.push(e.detail.text));
+  m.addEventListener("history", (e) => history.push(e.detail.text));
+  const link = await connectLamp(m);
+  Object.assign(link.state, { control: 3, activity: 0, i: 42 });
+  m.send({ kind: "start_recording" });
+  await until(() => m.telemetry.at(-1)?.magStatus?.activity === "Hold");
+  assert.equal(warnings.length, 0);
+  link.quench();
+  await until(() => warnings.length);
+  await sleep(300);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /QUENCH.*42\.000 A/);
+  assert.ok(m.telemetry.at(-1).magStatus.quenched);
+  m.send({ kind: "mag_activity", a: 0 });
+  await until(() => history.includes("Magnet alarm cleared: Quenched"));
+  assert.ok(history.some((h) => h.startsWith("MAGNET QUENCH")));
+}));
+
+test("an unreadable status leaves the readings alone and is reported once", () => withManager({}, async (m) => {
+  const link = new SimLamp();
+  const handle = link.handle.bind(link);
+  link.handle = (c) => (c === "X" ? "?X" : handle(c));
+  await connectLamp(m, link);
+  await until(() => m.telemetry.length > 6);
+  assert.equal(m.telemetry.at(-1).magStatus, null);
+  assert.equal(m.telemetry.at(-1).row.I0_A, 0);
+  assert.equal(m.messages.filter((s) => s.includes("not understood")).length, 1);
 }));
 
 const makeRow = (t) => ({ ...Object.fromEntries(COLUMNS.map((c, i) => [c, i + 0.5])), elapsed_s: t });

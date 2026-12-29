@@ -527,8 +527,14 @@ class DeviceManagerWorker(QThread):
         with self._cmds_lock:
             if self._is_urgent(cmd):
                 drop = "rf_on" if cmd["kind"] == "rf_off" else "mag_activity"
-                self._cmds = deque(c for c in self._cmds if c["kind"] != drop)
-                self._cmds.appendleft(cmd)
+                cmds = [c for c in self._cmds if c["kind"] != drop]
+                if cmd["kind"] == "mag_activity":
+                    # A magnet still in local mode refuses this Hold, so it is also sent
+                    # once more after a waiting control command (such as C3)
+                    control = [i for i, c in enumerate(cmds) if c["kind"] == "mag_control_state"]
+                    if control:
+                        cmds.insert(control[-1] + 1, dict(cmd))
+                self._cmds = deque([cmd] + cmds)
             else:
                 self._cmds.append(cmd)
             self._cmd_event.set()

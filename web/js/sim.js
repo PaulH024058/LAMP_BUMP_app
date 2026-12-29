@@ -69,9 +69,15 @@ export class SimRF extends SimLink {
 export class SimLamp extends SimLink {
   constructor() {
     super();
-    this.state = { control: 0, activity: 0, set: 0, rate: 5, i: 0 };
+    // As after power-up: local control, output clamped
+    this.state = { control: 0, activity: 4, set: 0, rate: 5, i: 0, trip: 0, system: 0, heater: 8 };
     this.t = mono();
     this.partial = "";
+  }
+
+  quench() {
+    this.advance();
+    Object.assign(this.state, { system: 1, trip: this.state.i, i: 0, activity: 0 });
   }
 
   advance() {
@@ -99,12 +105,24 @@ export class SimLamp extends SimLink {
       case "V": return "IPS120-10  SIMULATED";
       case "R":
         if (arg === 6) return `R+${s.rate.toFixed(3)}`;
-        return `R${s.i >= 0 ? "+" : ""}${(s.i + (arg === 2 ? noise(0.004) : 0)).toFixed(3)}`;
+        if (arg === 17) return `R${s.trip >= 0 ? "+" : ""}${s.trip.toFixed(3)}`;
+        {
+          const v = s.i + (arg === 2 ? noise(0.004) : 0);
+          return `R${v >= 0 ? "+" : ""}${v.toFixed(3)}`;
+        }
       case "C": s.control = arg; return "C";
+      case "X": {
+        const target = s.activity === 1 ? s.set : s.activity === 2 ? 0 : s.i;
+        return `X${s.system}0A${s.activity}C${s.control}H${s.heater}M0${s.i === target ? 0 : 1}P00`;
+      }
     }
     if (s.control !== 1 && s.control !== 3) return `?${cmd}`; // local: refuses remote commands
     switch (cmd[0]) {
-      case "A": s.activity = arg; return "A";
+      case "A":
+        if (s.activity === 4 && arg !== 0) return `?${cmd}`; // clamped: only Hold releases it
+        if (arg === 0) s.system = 0; // Hold clears a quench
+        s.activity = arg;
+        return "A";
       case "I": s.set = arg; return "I";
       case "S": s.rate = arg; return "S";
       case "P": return "P";

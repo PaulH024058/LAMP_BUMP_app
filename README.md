@@ -174,6 +174,9 @@ It talks to the instruments through the Web Serial API.
 * CSV files are interchangeable with the desktop app
 * The setpoint can be entered in tesla. It is converted with the factor above and always sent in amperes
 * **Curves** chooses what is plotted, and shows or hides the event markers
+* **LAMP status** shows quench and faults, limits, clamped output, control state and switch heater, as
+  reported by the power supply. A quench raises an alarm with the trip current. If the supply is clamped,
+  as after power-up, send Hold before Go to setpoint
 * **Compare CSV…** draws up to 4 other files over the current data
 * Sample and notes are saved in the CSV and restored when it is loaded
 

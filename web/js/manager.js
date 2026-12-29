@@ -3,7 +3,7 @@
 // "autoPc", "warning", "history" as events with the payload in event.detail.
 
 import { mono, sleep, after } from "./timers.js";
-import { RFGenerator, LampMagnet, BumpMagnet } from "./devices.js";
+import { RFGenerator, LampMagnet, BumpMagnet, decodeLampStatus } from "./devices.js";
 
 const COMM_GRACE_S = 2;
 const AUTO_MIN_STEP = 1;
@@ -27,6 +27,9 @@ export class DeviceManager extends EventTarget {
     this.lastR2 = NaN;
     this.lastSweep = NaN; // last rate the magnet accepted
     this.slowdownFailed = false;
+    this.magStatus = null; // decoded status of the LAMP supply, null if unknown
+    this.magAlarms = new Set(); // alarms now active, each reported once
+    this.badStatusSeen = false;
 
     this.settings = new Map(); // last command of each kind, for the start of a recording
 
@@ -82,6 +85,7 @@ export class DeviceManager extends EventTarget {
       case "mag_activity":
         if (cmd.a !== 0) break;
         this._cancel((c) => c.kind === "mag_activity");
+        this._repeatHoldAfterControl();
         this._guard(cmd, () => this._activity(cmd, { urgent: true }));
         return;
       case "auto_pc_stop":
@@ -94,6 +98,16 @@ export class DeviceManager extends EventTarget {
     }
     this.queue.push(cmd);
     this.wake();
+  }
+
+  /**
+   * Hold overtakes a waiting control command (such as C3) and is then refused by a
+   * magnet still in local mode. So it is also sent once more right after that command.
+   */
+  _repeatHoldAfterControl() {
+    const isControl = (c) => c?.kind === "mag_control_state";
+    const i = this.queue.findLastIndex(isControl);
+    if (i >= 0 || isControl(this.current)) this.queue.splice(i + 1, 0, { kind: "mag_activity", a: 0 });
   }
 
   _cancel(match) {
@@ -274,6 +288,9 @@ export class DeviceManager extends EventTarget {
     this._emit("magConnected", { ok: false });
     this.lastSweep = NaN;
     this.slowdownFailed = false;
+    this.magStatus = null;
+    this.magAlarms.clear();
+    this.badStatusSeen = false;
     this._forget("mag.");
     if (!quiet) this._event("Magnet disconnected");
   }
@@ -408,6 +425,43 @@ export class DeviceManager extends EventTarget {
     this._emit("warning", { which: "mag", text: `${text} Check the power supply.` });
   }
 
+  // ---------- magnet status ----------
+
+  /** Reads the status and reports each alarm once, when it appears. */
+  async _checkStatus(lamp) {
+    const reply = await lamp.readStatus();
+    const s = decodeLampStatus(reply);
+    if (this.lamp !== lamp) return;
+    this.magStatus = s;
+    if (!s) {
+      if (reply && !this.badStatusSeen) {
+        this.badStatusSeen = true;
+        this._status(`Magnet status not understood: "${reply}"`, "error");
+      }
+      return;
+    }
+    const active = new Set(s.system.filter((x) => x !== "Warming up"));
+    if (s.heaterFault) active.add("Switch heater fault");
+    const before = this.magAlarms;
+    this.magAlarms = active;
+    for (const alarm of active) {
+      if (before.has(alarm)) continue;
+      let text = `MAGNET ALARM: ${alarm}`;
+      if (alarm === "Quenched") {
+        const trip = await lamp.readTripA();
+        text = `MAGNET QUENCH detected${Number.isNaN(trip) ? "" : ` (trip current ${trip.toFixed(3)} A)`}`;
+      }
+      this._event(text, "error");
+      this._emit("warning", {
+        which: "mag",
+        text: alarm === "Quenched"
+          ? `${text}. The power supply takes the current to zero by itself. Check the magnet before using it again.`
+          : `${text}. Check the power supply.`,
+      });
+    }
+    for (const alarm of before) if (!active.has(alarm)) this._event(`Magnet alarm cleared: ${alarm}`);
+  }
+
   // ---------- main loop ----------
 
   async run() {
@@ -468,6 +522,7 @@ export class DeviceManager extends EventTarget {
         t.I0_A = await lamp.readR0A();
         t.I2_A = await lamp.readR2A();
         await this._limitSweep(lamp, Number.isNaN(t.I2_A) ? t.I0_A : t.I2_A);
+        await this._checkStatus(lamp);
       } catch { /* shown by the communication light */ }
       if (!Number.isNaN(t.I2_A)) this.lastR2 = t.I2_A;
       t.B_T = t.I0_A * LampMagnet.B_PER_AMP_T;
@@ -483,6 +538,7 @@ export class DeviceManager extends EventTarget {
     this._emit("telemetry", {
       row: t,
       cycleS: this.cycleS,
+      magStatus: this.magStatus,
       // A recording started or restarted during this cycle must not get its data.
       recorded: recording && this.recording && t.t_epoch >= this.t0,
       rfOk: now - this.rfLastOk <= grace,

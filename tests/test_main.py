@@ -126,6 +126,11 @@ class Worker(unittest.TestCase):
         for a in (1, 0, 2):
             w.queue_command({"kind": "mag_activity", "a": a})
         self.assertEqual([c["a"] for c in w._cmds], [0, 2])
+        w._cmds.clear()
+        w.queue_command({"kind": "mag_control_state", "c": 3})
+        w.queue_command({"kind": "mag_activity", "a": 0})
+        w.queue_command({"kind": "mag_activity", "a": 1})
+        self.assertEqual([c.get("a", "C3") for c in w._cmds], [0, "C3", 0, 1])
         self.go(w)
 
     def test_off_is_fast_in_a_slow_cycle_and_in_a_long_wait(self):

@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
+- Web version: LAMP status display (quench, faults, limits, activity, control, switch heater) with a quench alarm
 - Both versions: a magnet sweep faster than 20 A/min is slowed down automatically as it reaches 10 A
 - Both versions: `event` column in the CSV with the commands sent during the recording
 - Web version: setpoint in tesla, sample name and notes, choice of curves, event markers,
@@ -48,6 +49,7 @@ All notable changes to this project are documented in this file.
   RF command gap (replaces the scattered hard-coded 0.2 s / 0.05 s pauses)
 
 ### Fixed
+- Both versions: Hold clicked just after a control change was refused by a magnet still in local mode
 - Desktop app: BUMP field values lagged further and further behind; the newest value is now used
 - Desktop app: a quick second click replaced the first command; commands are now queued,
   with RF OFF and Hold sent first
