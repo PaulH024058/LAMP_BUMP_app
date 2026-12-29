@@ -71,7 +71,7 @@ B [T] = R0 [A] × 0.032458
 #### BUMP (Arduino-based, optional)
 
 * Read-only magnetic field measurement
-* Arduino Uno + StandardFirmata
+* Arduino Uno streaming the A0 voltage as text at 115200 baud, 10 Hz
 * Analog input A0
 * Calibration:
 
@@ -154,6 +154,43 @@ Data can be:
 
 ---
 
+## Web Version
+
+The `docs/` folder holds a JavaScript version that runs in the browser, with nothing to install.
+It talks to the instruments through the Web Serial API.
+
+* **Chrome or Edge on a computer** is required to control instruments
+* The browser must run on the computer the instruments are plugged into
+* USB-serial adapter drivers are still needed
+* Tick **Simulation** to try everything without instruments
+* It works offline after the first visit
+* CSV files are interchangeable with the desktop app
+
+**Run it locally** (opening `index.html` directly does not work):
+
+```bash
+python -m http.server 8000 --directory docs
+```
+
+Then open <http://localhost:8000>.
+
+**Publish it on GitHub Pages:** Settings → Pages → Deploy from a branch, then choose the branch and the `/docs` folder.
+
+**Run the tests** (Node.js 22 or newer, no packages to install):
+
+```bash
+node --test
+```
+
+### Safety notes for the web version
+
+* RF OFF and Hold go out ahead of waiting commands, and cancel a waiting RF ON or Go to
+* **Closing the tab does not turn RF off or stop a magnet sweep.** The browser asks for confirmation first, but a crash gives no warning
+* Two identical USB adapters look the same in the port chooser: check the readings before sending commands
+* Recordings are stored in the browser as they run, and offered for recovery after a crash
+
+---
+
 ## Installation (Development)
 
 ### Python Requirements
@@ -166,13 +203,8 @@ pip install pyside6 matplotlib pyserial pandas mplcursors pyfirmata pillow
 
 ### Arduino Setup (for BUMP)
 
-1. Open Arduino IDE
-2. Load:
-
-   ```
-   File → Examples → Firmata → StandardFirmata
-   ```
-3. Upload to Arduino Uno
+1. Open `arduino/bump_a0_streamer/bump_a0_streamer.ino` in the Arduino IDE
+2. Upload to Arduino Uno
 
 ---
 

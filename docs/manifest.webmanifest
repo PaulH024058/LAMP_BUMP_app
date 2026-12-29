@@ -1,0 +1,9 @@
+{
+  "name": "Plasma Control UB",
+  "short_name": "Plasma Control",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f4f6f8",
+  "theme_color": "#f4f6f8",
+  "icons": [{ "src": "img/icon_256.png", "sizes": "256x256", "type": "image/png" }]
+}

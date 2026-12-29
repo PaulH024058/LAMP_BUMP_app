@@ -1,0 +1,128 @@
+// Simulated instruments. They speak the real byte protocols, so the simulation mode
+// and the tests go through the same device code as the hardware.
+
+import { ByteLink } from "./links.js";
+import { RFGenerator } from "./devices.js";
+import { after, mono } from "./timers.js";
+
+class SimLink extends ByteLink {
+  constructor() {
+    super();
+    this.log = []; // everything written, for the tests
+    this.isOpen = false;
+  }
+  async open() { this.isOpen = true; }
+  async close() { this.isOpen = false; }
+  async write(bytes) {
+    if (!this.isOpen) throw new Error("port closed");
+    this.receive([...bytes]);
+  }
+  reply(bytes) { after(8, () => this.isOpen && this._push(bytes)); }
+}
+
+const noise = (a) => (Math.random() - 0.5) * 2 * a;
+
+export class SimRF extends SimLink {
+  constructor() {
+    super();
+    this.state = { on: false, power: 0, mode: 1, ct: 500, cl: 500 };
+  }
+
+  mismatch() {
+    const { ct, cl } = this.state;
+    return 0.02 + 0.98 * (1 - Math.exp(-((ct - 620) ** 2 + (cl - 380) ** 2) / (2 * 250 ** 2)));
+  }
+
+  receive(f) {
+    this.log.push(f);
+    const [addr, func, hi, lo, chk] = f;
+    if ((addr ^ func ^ hi ^ lo) !== chk) return;
+    const s = this.state;
+    const data = (hi << 8) | lo;
+    const fwd = s.on ? s.power : 0;
+    const absorbed = fwd * (1 - this.mismatch());
+    if (func === 0x4f) s.on = data === 1;
+    else if (func === 0x41) s.power = data;
+    else if (func === 0x4d) s.mode = data;
+    else if (func === 0x45) s.ct = data;
+    else if (func === 0x46) s.cl = data;
+    else {
+      if (s.mode === 2 && s.on) { // the matchbox tunes itself
+        s.ct += Math.round((620 - s.ct) / 8);
+        s.cl += Math.round((380 - s.cl) / 8);
+      }
+      const v = {
+        0xd1: fwd,
+        0xd4: fwd * this.mismatch(),
+        0xd2: absorbed > 0 ? 22 * Math.sqrt(absorbed) + noise(1.5) : 0,
+        0xd9: absorbed > 0 ? 48 * Math.sqrt(absorbed) + noise(3) : 0,
+        0xd5: s.ct,
+        0xd6: s.cl,
+      }[func];
+      if (v !== undefined) this.reply(RFGenerator.frame(addr, func, Math.max(0, Math.round(v))));
+      return;
+    }
+    this.reply(f);
+  }
+}
+
+export class SimLamp extends SimLink {
+  constructor() {
+    super();
+    this.state = { control: 0, activity: 0, set: 0, rate: 5, i: 0 };
+    this.t = mono();
+    this.partial = "";
+  }
+
+  advance() {
+    const now = mono();
+    const s = this.state;
+    const target = s.activity === 1 ? s.set : s.activity === 2 ? 0 : s.i;
+    const max = (s.rate / 60) * (now - this.t);
+    s.i += Math.max(-max, Math.min(max, target - s.i));
+    this.t = now;
+  }
+
+  receive(bytes) {
+    this.partial += String.fromCharCode(...bytes);
+    const parts = this.partial.split("\r");
+    this.partial = parts.pop();
+    for (const cmd of parts) this.reply([...`${this.handle(cmd)}\r`].map((c) => c.charCodeAt(0)));
+  }
+
+  handle(cmd) {
+    this.log.push(cmd);
+    this.advance();
+    const s = this.state;
+    const arg = Number(cmd.slice(1));
+    switch (cmd[0]) {
+      case "V": return "IPS120-10  SIMULATED";
+      case "R": return `R${s.i >= 0 ? "+" : ""}${(s.i + (arg === 2 ? noise(0.004) : 0)).toFixed(3)}`;
+      case "C": s.control = arg; return "C";
+    }
+    if (s.control !== 1 && s.control !== 3) return `?${cmd}`; // local: refuses remote commands
+    switch (cmd[0]) {
+      case "A": s.activity = arg; return "A";
+      case "I": s.set = arg; return "I";
+      case "S": s.rate = arg; return "S";
+      case "P": return "P";
+    }
+    return `?${cmd}`;
+  }
+}
+
+export class SimBump extends SimLink {
+  async open() {
+    await super.open();
+    const t0 = mono();
+    const tick = () => {
+      if (!this.isOpen) return;
+      const v = 2.6 + 0.8 * Math.sin((mono() - t0) / 8) + noise(0.005);
+      this._push([...`${v.toFixed(5)}\r\n`].map((c) => c.charCodeAt(0)));
+      after(100, tick);
+    };
+    tick();
+  }
+}
+
+export const simLink = (type) => new { RF: SimRF, LAMP: SimLamp, BUMP: SimBump }[type]();

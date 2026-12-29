@@ -32,6 +32,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
+- Web version in `docs/` (JavaScript, Web Serial), ready for GitHub Pages, with a
+  simulation mode, offline use and crash recovery of recordings
+- Arduino sketch for the BUMP probe
 - "Communication timing" panel: user-adjustable poll period, RF command gap and
   LAMP magnet command gap, saved between sessions
 - Measured telemetry cycle time shown live
@@ -41,4 +44,5 @@ All notable changes to this project are documented in this file.
   RF command gap (replaces the scattered hard-coded 0.2 s / 0.05 s pauses)
 
 ### Fixed
+- README described the wrong Arduino sketch for BUMP (StandardFirmata)
 - Syntax error in main window setup (`setHandleWidth(8)p`)

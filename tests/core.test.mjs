@@ -1,0 +1,279 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DeviceManager } from "../docs/js/manager.js";
+import { RFGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber } from "../docs/js/devices.js";
+import { SerialLink } from "../docs/js/links.js";
+import { SimRF, SimLamp, SimBump } from "../docs/js/sim.js";
+import { sleep } from "../docs/js/timers.js";
+import { toCsv, fromCsv, COLUMNS } from "../docs/js/csv.js";
+
+const until = async (cond, ms = 4000) => {
+  for (const end = Date.now() + ms; !cond();) {
+    if (Date.now() > end) throw new Error(`timed out: ${cond}`);
+    await sleep(5);
+  }
+};
+
+async function withManager(opts, fn) {
+  const m = new DeviceManager({ pollS: 0.05, rfGapS: 0, magGapS: 0, ...opts });
+  m.messages = [];
+  m.telemetry = [];
+  m.addEventListener("status", (e) => m.messages.push(e.detail.text));
+  m.addEventListener("telemetry", (e) => m.telemetry.push(e.detail));
+  const loop = m.run();
+  try {
+    await fn(m);
+  } finally {
+    await m.stop();
+    await loop;
+    await m._disconnectRf(true);
+    await m._disconnectMag(true);
+  }
+}
+const connectRf = async (m, link = new SimRF()) => {
+  m.send({ kind: "connect_rf", link, label: "sim", addr_mb: 1 });
+  await until(() => m.rf);
+  return link;
+};
+const connectLamp = async (m, link = new SimLamp()) => {
+  m.send({ kind: "connect_mag", mode: "LAMP", link, label: "sim" });
+  await until(() => m.lamp && !m.current);
+  return link;
+};
+
+test("RF frames match the Python app byte for byte", () => {
+  assert.deepEqual(RFGenerator.frame(0, 0x4f, 1), [0x00, 0x4f, 0x00, 0x01, 0x4e]);
+  assert.deepEqual(RFGenerator.frame(0, 0x41, 300), [0x00, 0x41, 0x01, 0x2c, 0x6c]);
+  assert.deepEqual(RFGenerator.frame(1, 0xd5, 0), [0x01, 0xd5, 0x00, 0x00, 0xd4]);
+});
+
+test("numbers: an empty or refused reply is NaN, never zero", () => {
+  for (const s of ["", " ", "R0", "0x10", "1.2.3", "Infinity"]) assert.ok(Number.isNaN(parseNumber(s)), s);
+  assert.equal(parseNumber("+12.345"), 12.345);
+  assert.equal(parseNumber("-0.5"), -0.5);
+});
+
+test("lane: urgent goes first, gap is kept, cancelled commands are not sent", async () => {
+  const lane = new CommandLane(0.05);
+  const order = [];
+  const times = [];
+  const job = (n) => () => { order.push(n); times.push(performance.now()); };
+  let stop = false;
+  await Promise.all([
+    lane.run(job("a")),
+    lane.run(job("b"), { cancelled: () => stop }),
+    lane.run(job("c")),
+    lane.run(() => { job("urgent")(); stop = true; }, { urgent: true }),
+  ]);
+  assert.deepEqual(order, ["a", "urgent", "c"]);
+  for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] >= 45);
+});
+
+test("RF commands and telemetry", () => withManager({}, async (m) => {
+  const link = await connectRf(m);
+  m.send({ kind: "set_power", power_w: 100 });
+  m.send({ kind: "rf_on" });
+  await until(() => m.telemetry.at(-1)?.row.P_fwd_W === 100);
+  const { row, rfOk } = m.telemetry.at(-1);
+  assert.equal(row.CT_permil, 500);
+  assert.ok(row.Vdc_V > 0 && row.RFpeak_V > row.Vdc_V);
+  assert.ok(Number.isNaN(row.B_T));
+  assert.ok(rfOk);
+  assert.ok(link.state.on);
+}));
+
+test("RF OFF right after other clicks is sent, and cancels a waiting RF ON", () =>
+  withManager({ rfGapS: 0.03 }, async (m) => {
+    const link = await connectRf(m);
+    m.send({ kind: "set_power", power_w: 50 });
+    m.send({ kind: "rf_on" });
+    m.send({ kind: "rf_off" });
+    m.send({ kind: "set_match_mode", mode: "Automatic" });
+    await until(() => link.state.mode === 2);
+    const onOff = link.log.filter((f) => f[1] === 0x4f).map((f) => f[3]);
+    assert.deepEqual(onOff, [0]);
+    assert.equal(link.state.power, 50);
+  }));
+
+test("RF OFF does not wait for a slow telemetry cycle", () => withManager({ rfGapS: 0.2 }, async (m) => {
+  const link = await connectRf(m);
+  await sleep(300); // in the middle of a cycle that takes over 1.2 s
+  const t = Date.now();
+  m.send({ kind: "rf_off" });
+  await until(() => link.log.some((f) => f[1] === 0x4f));
+  assert.ok(Date.now() - t < 500, `${Date.now() - t} ms`);
+}));
+
+test("optimizer lowers reflected power, stops on RF OFF and never parks on a worse point", { timeout: 60000 }, () =>
+  withManager({}, async (m) => {
+    const link = await connectRf(m);
+    m.send({ kind: "set_power", power_w: 1000 });
+    m.send({ kind: "rf_on" });
+    m.send({ kind: "auto_pc_params", step: 60, interval: 0.05 });
+    m.send({ kind: "set_match_mode", mode: "Automatic (Computer)" });
+    const before = link.mismatch();
+    // Telemetry runs between optimizer steps, so it sees where each step ended.
+    await until(() => {
+      const row = m.telemetry.at(-1)?.row;
+      return row?.P_fwd_W === 1000 && row.P_refl_W < (before * 1000) / 3;
+    }, 30000);
+    m.send({ kind: "rf_off" });
+    await until(() => !link.state.on);
+    m.send({ kind: "auto_pc_stop" });
+    await sleep(1500);
+    assert.ok(link.mismatch() < before / 3);
+    const n = link.log.filter((f) => f[1] === 0x45).length;
+    await sleep(400);
+    assert.equal(link.log.filter((f) => f[1] === 0x45).length, n);
+  }));
+
+test("LAMP: exact commands, refusals are reported, field comes from R0", () => withManager({}, async (m) => {
+  const link = await connectLamp(m);
+  m.send({ kind: "mag_setpoint", i_set_A: 1.5 });
+  await until(() => m.messages.some((s) => s.includes("REFUSED")));
+  link.log.length = 0;
+  m.send({ kind: "mag_control_state", c: 3 });
+  m.send({ kind: "mag_setpoint", i_set_A: 0.01 });
+  m.send({ kind: "mag_sweeprate", s_Amin: 24 });
+  m.send({ kind: "mag_polarity", p: 4 });
+  m.send({ kind: "mag_activity", a: 1 });
+  await until(() => link.state.i === 0.01);
+  assert.deepEqual(link.log.filter((c) => c[0] !== "R"), ["C3", "I0.010", "S24", "P4", "A1"]);
+  await until(() => m.telemetry.at(-1).row.I0_A === 0.01);
+  assert.equal(m.telemetry.at(-1).row.B_T, 0.01 * LampMagnet.B_PER_AMP_T);
+}));
+
+test("LAMP sweep rate: 25 A/min, 20 above 10 A, either polarity", () => withManager({}, async (m) => {
+  const link = await connectLamp(m);
+  link.state.control = 3;
+  for (const [i, asked, sent] of [[5, 100, 25], [10.5, 100, 20], [-10.5, 25, 20], [10.5, 12, 12]]) {
+    link.state.i = i;
+    await until(() => Math.abs(m.lastR2 - i) < 0.01);
+    m.send({ kind: "mag_sweeprate", s_Amin: asked });
+    await until(() => link.state.rate === sent);
+  }
+}));
+
+test("LAMP: the limit is right for a command sent just after connecting", () => withManager({}, async (m) => {
+  const link = new SimLamp();
+  Object.assign(link.state, { control: 3, i: 50 });
+  m.send({ kind: "connect_mag", mode: "LAMP", link, label: "sim" });
+  m.send({ kind: "mag_sweeprate", s_Amin: 25 });
+  await until(() => link.state.rate !== 5);
+  assert.equal(link.state.rate, 20);
+}));
+
+test("Hold wins over a waiting Go to setpoint", () => withManager({ magGapS: 0.03 }, async (m) => {
+  const link = await connectLamp(m);
+  link.state.control = 3;
+  m.send({ kind: "mag_activity", a: 1 });
+  m.send({ kind: "mag_activity", a: 0 });
+  await until(() => link.log.includes("A0"));
+  await sleep(200);
+  assert.ok(!link.log.includes("A1"));
+}));
+
+test("a late magnet reply is not taken for the next one", async () => {
+  const link = new SimLamp();
+  const lamp = new LampMagnet(link);
+  await lamp.open();
+  link._push([..."R+99.0\r"].map((c) => c.charCodeAt(0)));
+  assert.equal(await lamp.readR0A(), 0);
+});
+
+test("BUMP: calibration, newest value only, NaN when the stream stops", async () => {
+  const link = new SimBump();
+  link.open = async () => { link.isOpen = true; };
+  const bump = new BumpMagnet(link, { bootMs: 0 });
+  const line = (s) => link._push([...s].map((c) => c.charCodeAt(0)));
+  await bump.open();
+  line("8730\r\n2.10000\r\n2.20000\r\n2.4");
+  await sleep(20);
+  line("8730\r\n");
+  await sleep(20);
+  assert.ok(Math.abs(bump.readB() - ((2.4873 - 2.462) / 0.06365 * 0.0189 + 0.0037)) < 1e-12);
+  await sleep(1050);
+  assert.ok(Number.isNaN(bump.readB()));
+  await bump.close();
+});
+
+test("recording contains only rows taken after it starts", () => withManager({}, async (m) => {
+  await connectLamp(m);
+  m.send({ kind: "start_recording" });
+  await until(() => m.telemetry.filter((t) => t.recorded).length >= 3);
+  m.send({ kind: "stop_recording" });
+  const rec = m.telemetry.filter((t) => t.recorded).map((t) => t.row.elapsed_s);
+  assert.ok(rec[0] >= 0 && rec[0] < 0.5);
+  assert.ok(rec.every((v, i) => i === 0 || v > rec[i - 1]));
+}));
+
+/** Minimal Web Serial port. */
+class FakePort {
+  options = null;
+  async open(o) {
+    this.options = o;
+    this.written = [];
+    this._fresh();
+    this.writable = new WritableStream({ write: (b) => { this.written.push(...b); } });
+  }
+  _fresh() { this.readable = new ReadableStream({ start: (c) => { this.ctl = c; } }); }
+  async setSignals() { throw new Error("not supported"); }
+  async close() {
+    if (this.readable?.locked || this.writable?.locked) throw new Error("locked");
+    this.closed = true;
+  }
+}
+
+test("SerialLink: survives a framing error, reports an unplug, closes cleanly", async () => {
+  const port = new FakePort();
+  const link = new SerialLink(port, { baudRate: 9600 });
+  let lost = 0;
+  link.onLost = () => lost++;
+  await link.open();
+  await link.write([1, 2]);
+  assert.deepEqual(port.written, [1, 2]);
+  port.ctl.enqueue(new Uint8Array([7]));
+  port.ctl.enqueue(new Uint8Array([8, 9]));
+  assert.deepEqual(await link.readBytes(3, 200), [7, 8, 9]);
+
+  const old = port.ctl;
+  port._fresh();
+  old.error(new Error("framing"));
+  await sleep(20);
+  port.ctl.enqueue(new Uint8Array([5]));
+  assert.deepEqual(await link.readBytes(1, 200), [5]);
+  assert.equal(lost, 0);
+
+  const last = port.ctl;
+  port.readable = null;
+  last.error(new Error("unplugged"));
+  await sleep(20);
+  assert.equal(lost, 1);
+
+  const p2 = new FakePort();
+  const l2 = new SerialLink(p2, {});
+  l2.onLost = () => assert.fail("a normal close is not a lost link");
+  await l2.open();
+  await l2.close();
+  assert.ok(p2.closed);
+});
+
+test("an unplugged generator is reported and released", () => withManager({}, async (m) => {
+  const link = await connectRf(m);
+  let text = "";
+  m.addEventListener("linkLost", (e) => { text = e.detail.text; });
+  link.onLost();
+  await until(() => !m.rf);
+  assert.match(text, /may still be ON/);
+}));
+
+test("CSV round trip, and files written by the desktop app", () => {
+  const row = Object.fromEntries(COLUMNS.map((c, i) => [c, i + 0.5]));
+  row.B_T = NaN;
+  assert.deepEqual(fromCsv(toCsv([row])), [row]);
+  const py = `${COLUMNS.join(",")}\r\n1767225600.25,0.0,120,340,500,480,100,3,nan,nan,0.0123\r\n`;
+  const [r] = fromCsv(py);
+  assert.equal(r.Vdc_V, 120);
+  assert.ok(Number.isNaN(r.I0_A));
+  assert.throws(() => fromCsv("a,b\n1,2"), /Missing column/);
+});
