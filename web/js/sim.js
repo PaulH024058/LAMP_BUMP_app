@@ -97,7 +97,9 @@ export class SimLamp extends SimLink {
     const arg = Number(cmd.slice(1));
     switch (cmd[0]) {
       case "V": return "IPS120-10  SIMULATED";
-      case "R": return `R${s.i >= 0 ? "+" : ""}${(s.i + (arg === 2 ? noise(0.004) : 0)).toFixed(3)}`;
+      case "R":
+        if (arg === 6) return `R+${s.rate.toFixed(3)}`;
+        return `R${s.i >= 0 ? "+" : ""}${(s.i + (arg === 2 ? noise(0.004) : 0)).toFixed(3)}`;
       case "C": s.control = arg; return "C";
     }
     if (s.control !== 1 && s.control !== 3) return `?${cmd}`; // local: refuses remote commands

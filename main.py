@@ -104,6 +104,9 @@ class Row:
     I2_A: float     # R2 measured current (LAMP). For BUMP: NaN.
     B_T: float      # For LAMP: from R0; for BUMP: directly from calibration.
 
+    # Commands sent since the previous row: "12.34 s: RF ON sent; 12.80 s: ..."
+    event: str = ""
+
 
 # --------------------------
 # LED widget
@@ -139,6 +142,10 @@ class LampMagnetController:
       Version: V
     """
     B_PER_AMP_T = 0.032458  # B[T] = I[A] * 0.032458 (you requested using R0)
+
+    MAX_SWEEP = 25.0        # A/min
+    MAX_SWEEP_HIGH = 20.0   # A/min above HIGH_CURRENT_A
+    HIGH_CURRENT_A = 10.0
 
     def __init__(self, port: str, baud: int = 9600, timeout: float = 0.10, cmd_gap_s: float = 0.0):
         self.port = port
@@ -202,11 +209,19 @@ class LampMagnetController:
         self._writeline(f"I{i_set:.3f}")
         _ = self._readline()
 
-    def set_sweeprate_A_per_min(self, s: float):
+    def set_sweeprate_A_per_min(self, s: float) -> str:
         # Many setups use integer; accept float but send as integer A/min to be safe
         s_int = int(round(s))
         self._writeline(f"S{s_int}")
-        _ = self._readline()
+        return self._readline()
+
+    def read_sweeprate_A_per_min(self) -> float:
+        """Rate set in the power supply, also when set on its front panel."""
+        self._writeline("R6")
+        try:
+            return float(self._readline()[1:])
+        except ValueError:
+            return math.nan
 
     def set_polarity(self, p: int):
         self._writeline(f"P{p}")
@@ -491,6 +506,13 @@ class DeviceManagerWorker(QThread):
 
         # Magnet sweep-rate safety (LAMP)
         self._last_R2_A = math.nan  # used for sweep-rate clamp threshold
+        self._last_sweep = math.nan  # last rate sent
+        self._slowdown_failed = False
+        self._cycle_s = 0.0
+
+        # History of the recording
+        self._events: List[str] = []           # waiting for the next row
+        self._settings: Dict[str, str] = {}    # last command of each kind
 
     def stop(self):
         self._running = False
@@ -534,13 +556,35 @@ class DeviceManagerWorker(QThread):
         self.rf_comm_ok.emit(rf_ok)
         self.mag_comm_ok.emit(mag_ok)
 
+    def _event(self, text: str, key: Optional[str] = None):
+        """
+        A status that belongs in the history of a recording. With a key ("rf.power"),
+        it is also remembered as the setting in force.
+        """
+        self.status.emit(text)
+        if key:
+            self._settings[key] = text
+        if self._recording:
+            self._history(text)
+
+    def _history(self, text: str):
+        # ";" separates events; plain ASCII opens cleanly in Excel
+        text = text.replace(" ‰", " permil").replace(";", ",")
+        self._events.append(f"{time.time() - self._t0_record:.2f} s: {text}")
+
+    def _forget(self, device: str):
+        self._settings = {k: v for k, v in self._settings.items() if not k.startswith(device)}
+
     def _set_recording(self, on: bool):
         if self._recording == on:
             return
         self._recording = on
         if on:
             self._t0_record = time.time()
+            self._events = []
             self.status.emit("Recording started")
+            if self._settings:
+                self._history("Set before start: " + " | ".join(self._settings.values()))
         else:
             self.status.emit("Recording stopped")
         self.recording_state.emit(on)
@@ -557,7 +601,8 @@ class DeviceManagerWorker(QThread):
         self._rf_port_connected = ""
         self.rf_comm_ok.emit(False)
         self.rf_connected.emit(False, "")
-        self.status.emit("RF disconnected")
+        self._forget("rf.")
+        self._event("RF disconnected")
 
         self.auto_pc_enabled = False
         self.auto_pc_state.emit(False)
@@ -568,7 +613,7 @@ class DeviceManagerWorker(QThread):
         self.rf.open()
         self._rf_port_connected = port
         self.rf_connected.emit(True, port)
-        self.status.emit(f"RF connected on {port} (MB addr 0x{addr_mb:02X})")
+        self._event(f"RF connected on {port} (MB addr 0x{addr_mb:02X})")
 
         v = self.rf.read_vdc_V()
         if not is_nan(v):
@@ -595,7 +640,10 @@ class DeviceManagerWorker(QThread):
         self._mag_port_connected = ""
         self.mag_comm_ok.emit(False)
         self.mag_connected.emit(False, "")
-        self.status.emit("Magnet disconnected")
+        self._last_sweep = math.nan
+        self._slowdown_failed = False
+        self._forget("mag.")
+        self._event("Magnet disconnected")
 
     def _connect_mag(self, mode: str, port: Optional[str]):
         self._disconnect_mag()
@@ -634,7 +682,7 @@ class DeviceManagerWorker(QThread):
 
         self._mag_port_connected = port
         self.mag_connected.emit(True, port)
-        self.status.emit(f"Magnet {mode} connected on {port}")
+        self._event(f"Magnet {mode} connected on {port}")
         self._emit_comm_health()
 
     # ---------- RF match mode ----------
@@ -649,12 +697,12 @@ class DeviceManagerWorker(QThread):
             self.rf.set_mb_mode(2)
             self.auto_pc_enabled = False
             self.auto_pc_state.emit(False)
-            self.status.emit("Match mode set: Automatic (matchbox controls CL/CT)")
+            self._event("Match mode set: Automatic (matchbox controls CL/CT)", "rf.match")
         elif mode == "Manual":
             self.rf.set_mb_mode(1)
             self.auto_pc_enabled = False
             self.auto_pc_state.emit(False)
-            self.status.emit("Match mode set: Manual (computer/user controls CL/CT)")
+            self._event("Match mode set: Manual (computer/user controls CL/CT)", "rf.match")
         elif mode == "Automatic (Computer)":
             self.rf.set_mb_mode(1)
             self.auto_pc_enabled = True
@@ -667,7 +715,7 @@ class DeviceManagerWorker(QThread):
             if not is_nan(cl):
                 self._auto_cl = int(cl)
             self.auto_step = max(self.auto_min_step, int(self.auto_step))
-            self.status.emit("Match mode set: Automatic (Computer) — optimizer running")
+            self._event("Match mode set: Automatic (Computer), optimizer running", "rf.match")
 
     def _autotune_step(self):
         if not (self.auto_pc_enabled and self.rf):
@@ -729,6 +777,32 @@ class DeviceManagerWorker(QThread):
             raise RuntimeError("LAMP magnet not connected")
         return self.mag_lamp
 
+    def _limit_sweep(self, lamp: LampMagnetController, r2: float):
+        """
+        Slows a running sweep down when it goes above 10 A, or would before the next
+        check. It never speeds the sweep up again.
+        """
+        if not (abs(r2) + lamp.MAX_SWEEP / 60.0 * self._cycle_s > lamp.HIGH_CURRENT_A):
+            self._slowdown_failed = False
+            return
+        rate = lamp.read_sweeprate_A_per_min()
+        if is_nan(rate):
+            rate = self._last_sweep
+        if rate <= lamp.MAX_SWEEP_HIGH:
+            self._slowdown_failed = False
+            return
+        if self._slowdown_failed:
+            return  # already reported
+        reply = "" if is_nan(rate) else lamp.set_sweeprate_A_per_min(lamp.MAX_SWEEP_HIGH)
+        if reply and not reply.startswith("?"):
+            self._last_sweep = lamp.MAX_SWEEP_HIGH
+            self._event(f"Sweep rate {lamp.MAX_SWEEP_HIGH:.0f} A/min (slowed automatically near "
+                        f"{lamp.HIGH_CURRENT_A:.0f} A, was {rate:.0f})", "mag.sweep")
+        else:
+            self._slowdown_failed = True
+            self._event(f"WARNING: could not limit the sweep to {lamp.MAX_SWEEP_HIGH:.0f} A/min near "
+                        f"{lamp.HIGH_CURRENT_A:.0f} A ({reply or 'no answer'}). Check the power supply.")
+
     def _apply_cmd(self, cmd: Dict[str, Any]):
         kind = cmd.get("kind")
 
@@ -756,18 +830,18 @@ class DeviceManagerWorker(QThread):
             # RF controls
             elif kind == "rf_on" and self.rf:
                 self.rf.rf_on()
-                self.status.emit("RF ON sent")
+                self._event("RF ON sent", "rf.on")
 
             elif kind == "rf_off":
                 if self.rf:
                     self.rf.rf_off()
-                    self.status.emit("RF OFF sent")
+                    self._event("RF OFF sent", "rf.on")
                 else:
                     self.status.emit("RF OFF not sent: RF generator not connected")
 
             elif kind == "set_power" and self.rf:
                 self.rf.set_power_w(int(cmd["power_w"]))
-                self.status.emit(f"Power set: {int(cmd['power_w'])} W")
+                self._event(f"Power set: {int(cmd['power_w'])} W", "rf.power")
 
             elif kind == "set_match_mode":
                 self._set_match_mode(str(cmd["mode"]))
@@ -777,7 +851,7 @@ class DeviceManagerWorker(QThread):
                     self.status.emit("CL/CT write ignored (not in Manual mode)")
                 else:
                     self.rf.set_ct_cl(int(cmd["ct"]), int(cmd["cl"]))
-                    self.status.emit(f"Manual CT/CL set: CT={int(cmd['ct'])} ‰, CL={int(cmd['cl'])} ‰")
+                    self._event(f"Manual CT/CL set: CT={int(cmd['ct'])} ‰, CL={int(cmd['cl'])} ‰", "rf.ctcl")
 
             elif kind == "auto_pc_start":
                 if self._match_mode != "Automatic (Computer)":
@@ -785,17 +859,17 @@ class DeviceManagerWorker(QThread):
                 else:
                     self.auto_pc_enabled = True
                     self.auto_pc_state.emit(True)
-                    self.status.emit("Auto(Computer) optimizer enabled")
+                    self._event("Auto(Computer) optimizer enabled")
 
             elif kind == "auto_pc_stop":
                 self.auto_pc_enabled = False
                 self.auto_pc_state.emit(False)
-                self.status.emit("Auto(Computer) optimizer stopped")
+                self._event("Auto(Computer) optimizer stopped")
 
             elif kind == "auto_pc_params":
                 self.auto_step = int(cmd.get("step", self.auto_step))
                 self.auto_interval = float(cmd.get("interval", self.auto_interval))
-                self.status.emit(f"Auto(Computer) params: step={self.auto_step} ‰, interval={self.auto_interval:.2f}s")
+                self._event(f"Auto(Computer) params: step={self.auto_step} ‰, interval={self.auto_interval:.2f}s")
 
             # Communication timing
             elif kind == "set_timing":
@@ -816,19 +890,19 @@ class DeviceManagerWorker(QThread):
                 # only valid for LAMP
                 lamp = self._lamp()
                 lamp.set_control(int(cmd["c"]))
-                self.status.emit(f"Magnet control set: C{int(cmd['c'])}")
+                self._event(f"Magnet control set: C{int(cmd['c'])}", "mag.control")
 
             elif kind == "mag_activity":
                 lamp = self._lamp()
                 a = int(cmd["a"])
                 lamp.set_activity(a)
-                self.status.emit(f"Magnet activity: A{a}")
+                self._event(f"Magnet activity: A{a}", "mag.activity")
 
             elif kind == "mag_setpoint":
                 lamp = self._lamp()
                 i_set = float(cmd["i_set_A"])
                 lamp.set_setpoint_A(i_set)
-                self.status.emit(f"Magnet setpoint: {i_set:.3f} A")
+                self._event(f"Magnet setpoint: {i_set:.3f} A", "mag.setpoint")
 
             elif kind == "mag_sweeprate":
                 lamp = self._lamp()
@@ -836,14 +910,16 @@ class DeviceManagerWorker(QThread):
 
                 # clamp rule (A/min): always <=25; if |R2|>10 then <=20
                 r2 = self._last_R2_A
-                max_s = 20.0 if (not is_nan(r2) and abs(r2) > 10.0) else 25.0
+                high = not is_nan(r2) and abs(r2) > lamp.HIGH_CURRENT_A
+                max_s = lamp.MAX_SWEEP_HIGH if high else lamp.MAX_SWEEP
                 s_send = max(0.0, min(user_s, max_s))
 
                 lamp.set_sweeprate_A_per_min(s_send)
+                self._last_sweep = s_send
                 if s_send != user_s:
-                    self.status.emit(f"Sweep rate clamped to {s_send:.0f} A/min (requested {user_s:.0f})")
+                    self._event(f"Sweep rate clamped to {s_send:.0f} A/min (requested {user_s:.0f})", "mag.sweep")
                 else:
-                    self.status.emit(f"Sweep rate set: {s_send:.0f} A/min")
+                    self._event(f"Sweep rate set: {s_send:.0f} A/min", "mag.sweep")
 
             elif kind == "mag_polarity":
                 lamp = self._lamp()
@@ -851,7 +927,7 @@ class DeviceManagerWorker(QThread):
                 if p not in (0, 1, 2, 4):
                     raise ValueError("Polarity must be P0/P1/P2/P4")
                 lamp.set_polarity(p)
-                self.status.emit(f"Magnet polarity command: P{p}")
+                self._event(f"Magnet polarity command: P{p}", "mag.polarity")
 
             # Recording
             elif kind == "start_recording":
@@ -883,6 +959,7 @@ class DeviceManagerWorker(QThread):
             t = time.time()
             cycle_s = t - last  # actual time between telemetry samples
             last = t
+            self._cycle_s = cycle_s
 
             # ---- RF telemetry ----
             # Spacing between commands is enforced by self.rf.gap (user-set "RF command gap").
@@ -914,6 +991,7 @@ class DeviceManagerWorker(QThread):
                     I2 = self.mag_lamp.read_R2_A()
                     if not is_nan(I2):
                         self._last_R2_A = I2
+                    self._limit_sweep(self.mag_lamp, I0 if is_nan(I2) else I2)
                     B = self.mag_lamp.B_from_R0(I0)  # per your request: use R0 for B
                     if any(not is_nan(v) for v in (I0, I2, B)):
                         self._mag_last_ok = time.time()
@@ -930,7 +1008,9 @@ class DeviceManagerWorker(QThread):
             self._emit_comm_health()
 
             elapsed = (t - self._t0_record) if (self._recording and self._t0_record) else 0.0
+            events, self._events = self._events, []
             self.telemetry.emit({
+                "event": "; ".join(events),
                 "t_epoch": t,
                 "elapsed_s": elapsed,
                 "cycle_s": cycle_s,
@@ -1701,7 +1781,12 @@ class MainWindow(QMainWindow):
                 I0_A=telem["I0_A"],
                 I2_A=telem["I2_A"],
                 B_T=telem["B_T"],
+                event=telem["event"],
             ))
+        elif telem["event"] and self.rows:
+            # Sent after the last row, just before the recording stopped
+            last = self.rows[-1]
+            last.event = "; ".join(e for e in (last.event, telem["event"]) if e)
 
     # ---------------- CSV I/O ----------------
 
@@ -1734,6 +1819,7 @@ class MainWindow(QMainWindow):
                     I0_A=float(r["I0_A"]),
                     I2_A=float(r["I2_A"]),
                     B_T=float(r["B_T"]),
+                    event=r["event"] if isinstance(r.get("event"), str) else "",
                 ))
 
             for row in self.rows[-2000:]:

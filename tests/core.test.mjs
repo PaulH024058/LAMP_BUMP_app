@@ -261,19 +261,83 @@ test("SerialLink: survives a framing error, reports an unplug, closes cleanly", 
 test("an unplugged generator is reported and released", () => withManager({}, async (m) => {
   const link = await connectRf(m);
   let text = "";
-  m.addEventListener("linkLost", (e) => { text = e.detail.text; });
+  m.addEventListener("warning", (e) => { text = e.detail.text; });
   link.onLost();
   await until(() => !m.rf);
   assert.match(text, /may still be ON/);
 }));
 
-test("CSV round trip, and files written by the desktop app", () => {
-  const row = Object.fromEntries(COLUMNS.map((c, i) => [c, i + 0.5]));
-  row.B_T = NaN;
-  assert.deepEqual(fromCsv(toCsv([row])), [row]);
+test("sweep is slowed down near 10 A, also when the rate was set on the front panel", () => withManager({}, async (m) => {
+  const link = await connectLamp(m);
+  Object.assign(link.state, { control: 3, i: 9.9, rate: 25, set: 50, activity: 1 });
+  await until(() => link.state.rate === 20);
+  assert.ok(Math.abs(link.state.i) < 10.2);
+  assert.equal(link.log.filter((c) => c[0] === "S").length, 1);
+  link.state.i = 2; // back down: not sped up again
+  await sleep(300);
+  assert.equal(link.state.rate, 20);
+  Object.assign(link.state, { i: -30, rate: 24 });
+  await until(() => link.state.rate === 20);
+}));
+
+test("no slowdown at low current or at an allowed rate", () => withManager({}, async (m) => {
+  const link = await connectLamp(m);
+  Object.assign(link.state, { control: 3, i: 5, rate: 25 });
+  await sleep(300);
+  link.state.rate = 12;
+  link.state.i = 60;
+  await sleep(300);
+  assert.equal(link.log.filter((c) => c[0] === "S").length, 0);
+}));
+
+test("a refused slowdown is reported once", () => withManager({}, async (m) => {
+  const warnings = [];
+  m.addEventListener("warning", (e) => warnings.push(e.detail.text));
+  const link = await connectLamp(m); // local mode
+  Object.assign(link.state, { i: 30, rate: 25 });
+  await sleep(500);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /refused/);
+}));
+
+test("history: settings at the start, then each command with its time", () => withManager({}, async (m) => {
+  const history = [];
+  m.addEventListener("history", (e) => history.push(e.detail));
+  await connectRf(m);
+  await connectLamp(m);
+  m.send({ kind: "set_power", power_w: 80 });
+  await until(() => m.rf && m.messages.some((s) => s.includes("80 W")));
+  assert.equal(history.length, 0);
+  m.send({ kind: "start_recording" });
+  m.send({ kind: "set_manual_ctcl", ct: 400, cl: 300 });
+  m.send({ kind: "rf_off" });
+  m.send({ kind: "mag_setpoint", i_set_A: 1 }); // refused: local mode
+  await until(() => history.length === 4);
+  assert.match(history[0].text, /Set before start: Power set: 80 W/);
+  assert.equal(history[1].text, "RF OFF sent");
+  assert.equal(history[2].text, "Manual CT/CL set: CT=400 permil, CL=300 permil");
+  assert.match(history[3].text, /REFUSED/);
+  assert.ok(history.every((h, i) => h.t >= 0 && (i === 0 || h.t >= history[i - 1].t)));
+}));
+
+const makeRow = (t) => ({ ...Object.fromEntries(COLUMNS.map((c, i) => [c, i + 0.5])), elapsed_s: t });
+
+test("CSV round trip with events, sample and notes", () => {
+  const data = {
+    rows: [makeRow(0.5), { ...makeRow(1), B_T: NaN }, makeRow(1.5)],
+    events: [{ t: 0, text: 'Set before start: A | B, "x"' }, { t: 0.7, text: "RF ON sent" }, { t: 0.8, text: "Power set: 5 W" }, { t: 1.9, text: "RF OFF sent" }],
+    sample: "Si, no 3",
+    notes: "first line | second",
+  };
+  assert.deepEqual(fromCsv(toCsv(data)), data);
+  assert.ok(toCsv({ rows: [makeRow(0)], notes: "a\r\n b" }).includes(",a | b\r\n"));
+});
+
+test("CSV files from earlier versions", () => {
   const py = `${COLUMNS.join(",")}\r\n1767225600.25,0.0,120,340,500,480,100,3,nan,nan,0.0123\r\n`;
-  const [r] = fromCsv(py);
+  const { rows: [r], events } = fromCsv(py);
   assert.equal(r.Vdc_V, 120);
   assert.ok(Number.isNaN(r.I0_A));
+  assert.deepEqual(events, []);
   assert.throws(() => fromCsv("a,b\n1,2"), /Missing column/);
 });

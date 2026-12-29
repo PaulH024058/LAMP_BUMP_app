@@ -1,6 +1,6 @@
 // Owns the devices: command queue, telemetry loop, RF match optimizer, recording state.
 // Emits "telemetry", "status", "rfConnected", "magConnected", "recording", "matchMode",
-// "autoPc", "linkLost" as events with the payload in event.detail.
+// "autoPc", "warning", "history" as events with the payload in event.detail.
 
 import { mono, sleep, after } from "./timers.js";
 import { RFGenerator, LampMagnet, BumpMagnet } from "./devices.js";
@@ -25,6 +25,10 @@ export class DeviceManager extends EventTarget {
     this.rfLastOk = this.magLastOk = -Infinity;
     this.cycleS = 0;
     this.lastR2 = NaN;
+    this.lastSweep = NaN; // last rate the magnet accepted
+    this.slowdownFailed = false;
+
+    this.settings = new Map(); // last command of each kind, for the start of a recording
 
     this.recording = false;
     this.t0 = 0;
@@ -35,6 +39,28 @@ export class DeviceManager extends EventTarget {
 
   _emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
   _status(text, level = "info") { this._emit("status", { text, level }); }
+
+  /**
+   * A status that belongs in the history of a recording. With a key ("rf.power"),
+   * it is also remembered as the setting in force.
+   */
+  _event(text, level = "info", key = null) {
+    this._status(text, level);
+    if (key) this.settings.set(key, text);
+    if (this.recording) this._history(text);
+  }
+
+  _history(text) {
+    this._emit("history", {
+      t: Date.now() / 1000 - this.t0,
+      // ";" separates events in the CSV; plain ASCII opens cleanly in Excel
+      text: text.replaceAll(" ‰", " permil").replaceAll(";", ","),
+    });
+  }
+
+  _forget(device) {
+    for (const k of this.settings.keys()) if (k.startsWith(device)) this.settings.delete(k);
+  }
 
   // ---------- commands ----------
 
@@ -50,7 +76,7 @@ export class DeviceManager extends EventTarget {
         this._guard(cmd, async () => {
           if (!this.rf) return this._status("RF OFF not sent: RF generator not connected", "error");
           await this.rf.rfOff();
-          this._status("RF OFF sent");
+          this._event("RF OFF sent", "info", "rf.on");
         });
         return;
       case "mag_activity":
@@ -61,7 +87,7 @@ export class DeviceManager extends EventTarget {
       case "auto_pc_stop":
         this._cancel((c) => c.kind === "auto_pc_start");
         this._setAuto(false);
-        this._status("Auto(Computer) optimizer stopped");
+        this._event("Auto(Computer) optimizer stopped");
         return;
       case "start_recording": this._setRecording(true); return;
       case "stop_recording": this._setRecording(false); return;
@@ -101,16 +127,20 @@ export class DeviceManager extends EventTarget {
   }
 
   /** Reports what the magnet answered: it echoes accepted commands and starts refusals with "?". */
-  _lampReply(reply, text) {
-    if (reply === null) return;
-    if (reply.startsWith("?")) this._status(`${text}: REFUSED by the magnet (${reply})`, "error");
-    else if (reply === "") this._status(`${text}: sent, but the magnet did not answer`, "error");
-    else this._status(text);
+  _lampReply(reply, text, key) {
+    if (reply === null) return false;
+    if (reply.startsWith("?")) this._event(`${text}: REFUSED by the magnet (${reply})`, "error");
+    else if (reply === "") this._event(`${text}: sent, but the magnet did not answer`, "error");
+    else {
+      this._event(text, "info", key);
+      return true;
+    }
+    return false;
   }
 
   async _activity(cmd, opts) {
     const reply = await this._needLamp().setActivity(cmd.a, opts);
-    this._lampReply(reply, `Magnet activity A${cmd.a}`);
+    this._lampReply(reply, `Magnet activity A${cmd.a} (${["Hold", "Go to setpoint", "Go to zero"][cmd.a]})`, "mag.activity");
   }
 
   async _execute(cmd) {
@@ -122,11 +152,11 @@ export class DeviceManager extends EventTarget {
       case "disconnect_mag": return this._disconnectMag();
 
       case "rf_on":
-        if (await this._needRf().rfOn(opts)) this._status("RF ON sent");
+        if (await this._needRf().rfOn(opts)) this._event("RF ON sent", "info", "rf.on");
         return;
       case "set_power":
         await this._needRf().setPowerW(cmd.power_w);
-        this._status(`Power set: ${cmd.power_w} W`);
+        this._event(`Power set: ${cmd.power_w} W`, "info", "rf.power");
         return;
       case "set_match_mode": return this._setMatchMode(cmd.mode);
       case "set_manual_ctcl":
@@ -135,7 +165,7 @@ export class DeviceManager extends EventTarget {
           return;
         }
         await this._needRf().setCtCl(cmd.ct, cmd.cl);
-        this._status(`Manual CT/CL set: CT=${cmd.ct} ‰, CL=${cmd.cl} ‰`);
+        this._event(`Manual CT/CL set: CT=${cmd.ct} ‰, CL=${cmd.cl} ‰`, "info", "rf.ctcl");
         return;
 
       case "auto_pc_start":
@@ -144,12 +174,12 @@ export class DeviceManager extends EventTarget {
           return;
         }
         this._setAuto(true);
-        this._status("Auto(Computer) optimizer enabled");
+        this._event("Auto(Computer) optimizer enabled");
         return;
       case "auto_pc_params":
         this.auto.step = cmd.step;
         this.auto.interval = cmd.interval;
-        this._status(`Auto(Computer) params: step=${cmd.step} ‰, interval=${cmd.interval.toFixed(2)}s`);
+        this._event(`Auto(Computer) params: step=${cmd.step} ‰, interval=${cmd.interval.toFixed(2)}s`);
         return;
 
       case "set_timing":
@@ -162,20 +192,21 @@ export class DeviceManager extends EventTarget {
         return;
 
       case "mag_control_state":
-        return this._lampReply(await this._needLamp().setControl(cmd.c), `Magnet control C${cmd.c}`);
+        return this._lampReply(await this._needLamp().setControl(cmd.c), `Magnet control C${cmd.c}`, "mag.control");
       case "mag_activity": return this._activity(cmd, opts);
       case "mag_setpoint":
         return this._lampReply(await this._needLamp().setSetpointA(cmd.i_set_A),
-          `Magnet setpoint ${cmd.i_set_A.toFixed(3)} A`);
+          `Magnet setpoint ${cmd.i_set_A.toFixed(3)} A`, "mag.setpoint");
       case "mag_sweeprate": {
         const s = Math.max(0, Math.min(cmd.s_Amin, LampMagnet.maxSweepRate(this.lastR2)));
         const clamped = s !== cmd.s_Amin ? ` (clamped, requested ${cmd.s_Amin.toFixed(0)})` : "";
-        return this._lampReply(await this._needLamp().setSweepRate(s),
-          `Magnet sweep rate ${s.toFixed(0)} A/min${clamped}`);
+        if (this._lampReply(await this._needLamp().setSweepRate(s),
+          `Magnet sweep rate ${s.toFixed(0)} A/min${clamped}`, "mag.sweep")) this.lastSweep = s;
+        return;
       }
       case "mag_polarity":
         if (![0, 1, 2, 4].includes(cmd.p)) throw new Error("Polarity must be P0/P1/P2/P4");
-        return this._lampReply(await this._needLamp().setPolarity(cmd.p), `Magnet polarity P${cmd.p}`);
+        return this._lampReply(await this._needLamp().setPolarity(cmd.p), `Magnet polarity P${cmd.p}`, "mag.polarity");
       default: throw new Error("unknown command");
     }
   }
@@ -196,7 +227,7 @@ export class DeviceManager extends EventTarget {
     }
     this.rf = rf;
     this._emit("rfConnected", { ok: true });
-    this._status(`RF connected on ${label} (MB addr 0x${addr_mb.toString(16).padStart(2, "0")})`);
+    this._event(`RF connected on ${label} (MB addr 0x${addr_mb.toString(16).padStart(2, "0")})`);
   }
 
   async _disconnectRf(quiet = false) {
@@ -206,7 +237,8 @@ export class DeviceManager extends EventTarget {
     this._setAuto(false);
     if (rf) await rf.close();
     this._emit("rfConnected", { ok: false });
-    if (!quiet) this._status("RF disconnected");
+    this._forget("rf.");
+    if (!quiet) this._event("RF disconnected");
   }
 
   async _connectMag({ mode, link, label }) {
@@ -231,7 +263,7 @@ export class DeviceManager extends EventTarget {
       this.bump = mag;
     }
     this._emit("magConnected", { ok: true, mode });
-    this._status(`Magnet ${mode} connected on ${label}`);
+    this._event(`Magnet ${mode} connected on ${label}`);
   }
 
   async _disconnectMag(quiet = false) {
@@ -240,24 +272,27 @@ export class DeviceManager extends EventTarget {
     this.magLastOk = -Infinity;
     if (mag) await mag.close();
     this._emit("magConnected", { ok: false });
-    if (!quiet) this._status("Magnet disconnected");
+    this.lastSweep = NaN;
+    this.slowdownFailed = false;
+    this._forget("mag.");
+    if (!quiet) this._event("Magnet disconnected");
   }
 
   _lost(which, device) {
     if (which === "rf" && this.rf === device) {
       this._disconnectRf(true);
-      this._emit("linkLost", { which, text: "RF generator link lost. RF may still be ON: check the generator." });
-      this._status("RF generator link lost", "error");
+      this._emit("warning", { which, text: "RF generator link lost. RF may still be ON: check the generator." });
+      this._event("RF generator link lost", "error");
     } else if (which === "mag" && (this.lamp === device || this.bump === device)) {
       const lamp = this.lamp === device;
       this._disconnectMag(true);
-      this._emit("linkLost", {
+      this._emit("warning", {
         which,
         text: lamp
           ? "Magnet link lost. A running sweep continues: check the power supply."
           : "BUMP probe link lost.",
       });
-      this._status("Magnet link lost", "error");
+      this._event("Magnet link lost", "error");
     }
   }
 
@@ -269,6 +304,7 @@ export class DeviceManager extends EventTarget {
     if (on) this.t0 = Date.now() / 1000;
     this._emit("recording", { on });
     this._status(on ? "Recording started" : "Recording stopped");
+    if (on && this.settings.size) this._history(`Set before start: ${[...this.settings.values()].join(" | ")}`);
   }
 
   // ---------- RF matching ----------
@@ -284,15 +320,15 @@ export class DeviceManager extends EventTarget {
     if (mode === "Automatic") {
       this._setAuto(false);
       await rf.setMatchboxMode(2);
-      this._status("Match mode set: Automatic (matchbox controls CL/CT)");
+      this._event("Match mode set: Automatic (matchbox controls CL/CT)", "info", "rf.match");
     } else {
       this._setAuto(false);
       await rf.setMatchboxMode(1);
       if (mode === "Automatic (Computer)") {
         this._setAuto(true);
-        this._status("Match mode set: Automatic (Computer), optimizer running");
+        this._event("Match mode set: Automatic (Computer), optimizer running", "info", "rf.match");
       } else {
-        this._status("Match mode set: Manual (computer/user controls CL/CT)");
+        this._event("Match mode set: Manual (computer/user controls CL/CT)", "info", "rf.match");
       }
     }
     this.matchMode = mode;
@@ -336,6 +372,40 @@ export class DeviceManager extends EventTarget {
     // Always finish on the best point, not on the last one tried.
     if (this.rf === rf && (at.ct !== best.ct || at.cl !== best.cl)) await rf.setCtCl(best.ct, best.cl);
     if (!stop() && best.pr >= pr0) auto.step = Math.max(AUTO_MIN_STEP, Math.floor(step / 2));
+  }
+
+  // ---------- magnet sweep-rate limit ----------
+
+  /**
+   * Slows a running sweep down when it goes above 10 A, or would before the next check.
+   * It never speeds the sweep up again. The rate is read back from the power supply,
+   * so a rate set on the front panel counts too.
+   */
+  async _limitSweep(lamp, r2) {
+    const { MAX_SWEEP, MAX_SWEEP_HIGH, HIGH_CURRENT_A } = LampMagnet;
+    if (!(Math.abs(r2) + (MAX_SWEEP / 60) * this.cycleS > HIGH_CURRENT_A)) {
+      this.slowdownFailed = false;
+      return;
+    }
+    const read = await lamp.readSweepRate();
+    const rate = Number.isNaN(read) ? this.lastSweep : read;
+    if (rate <= MAX_SWEEP_HIGH) {
+      this.slowdownFailed = false;
+      return;
+    }
+    if (this.slowdownFailed) return; // already reported
+    const reply = Number.isNaN(rate) ? "" : await lamp.setSweepRate(MAX_SWEEP_HIGH);
+    if (reply && !reply.startsWith("?")) {
+      this.lastSweep = MAX_SWEEP_HIGH;
+      this._event(`Magnet sweep rate ${MAX_SWEEP_HIGH} A/min (slowed automatically near ${HIGH_CURRENT_A} A, was ${rate.toFixed(0)})`, "info", "mag.sweep");
+      return;
+    }
+    this.slowdownFailed = true;
+    const why = Number.isNaN(rate) ? "the sweep rate could not be read"
+      : reply ? `the magnet refused (${reply}). Is it in local mode?` : "the magnet did not answer";
+    const text = `Could not limit the sweep to ${MAX_SWEEP_HIGH} A/min near ${HIGH_CURRENT_A} A: ${why}`;
+    this._event(text, "error");
+    this._emit("warning", { which: "mag", text: `${text} Check the power supply.` });
   }
 
   // ---------- main loop ----------
@@ -397,6 +467,7 @@ export class DeviceManager extends EventTarget {
       try {
         t.I0_A = await lamp.readR0A();
         t.I2_A = await lamp.readR2A();
+        await this._limitSweep(lamp, Number.isNaN(t.I2_A) ? t.I0_A : t.I2_A);
       } catch { /* shown by the communication light */ }
       if (!Number.isNaN(t.I2_A)) this.lastR2 = t.I2_A;
       t.B_T = t.I0_A * LampMagnet.B_PER_AMP_T;

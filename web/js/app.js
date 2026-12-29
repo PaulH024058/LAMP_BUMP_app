@@ -1,9 +1,9 @@
 import { useWorkerTimers } from "./timers.js";
 import { SerialLink } from "./links.js";
-import { SERIAL_OPTIONS } from "./devices.js";
+import { SERIAL_OPTIONS, LampMagnet } from "./devices.js";
 import { DeviceManager } from "./manager.js";
 import { simLink } from "./sim.js";
-import { LivePlot } from "./plot.js";
+import { LivePlot, PANELS, MAX_COMPARE } from "./plot.js";
 import { openStore } from "./store.js";
 import { toCsv, fromCsv } from "./csv.js";
 
@@ -19,6 +19,8 @@ const READOUTS = [
 const fmt = (v, digits) => (Number.isNaN(v) ? "—" : v.toFixed(digits));
 
 let rows = [];
+let events = []; // commands sent during the recording: { t, text }
+let fileName = ""; // set when the data came from a file
 let unsaved = false;
 let simulatedRows = false;
 let recording = false;
@@ -108,11 +110,17 @@ for (const [key, label] of READOUTS) {
   $("readouts").append(div);
 }
 
-function setRows(next) {
-  rows = next;
-  plot.setRows(rows);
-  $("empty").hidden = rows.length > 0;
+/** Replaces the current data. The sample and notes fields always describe this data. */
+function setData(data, name = "") {
+  rows = data.rows;
+  events = data.events;
+  fileName = name;
+  $("sample").value = data.sample;
+  $("notes").value = data.notes;
+  plot.setMain({ name: name || "Current recording", rows, events });
+  $("empty").hidden = plot.files().length > 0;
 }
+const readMeta = () => ({ sample: $("sample").value, notes: $("notes").value });
 
 function refresh() {
   const busy = connected.rf || connected.mag || connecting.rf || connecting.mag;
@@ -212,7 +220,7 @@ on("btn-timing", () => {
 
 on("btn-control", () => mgr.send({ kind: "mag_control_state", c: Number($("control").value) }));
 on("btn-polarity", () => mgr.send({ kind: "mag_polarity", p: Number($("polarity").value) }));
-on("btn-setpoint", () => mgr.send({ kind: "mag_setpoint", i_set_A: num("setpoint") }));
+on("btn-setpoint", () => mgr.send({ kind: "mag_setpoint", i_set_A: setpointA() }));
 on("btn-sweep", () => mgr.send({ kind: "mag_sweeprate", s_Amin: num("sweep", { int: true }) }));
 on("btn-hold", () => mgr.send({ kind: "mag_activity", a: 0 }));
 on("btn-goto-set", () => mgr.send({ kind: "mag_activity", a: 1 }));
@@ -222,11 +230,37 @@ $("match").addEventListener("change", refresh);
 $("sim").addEventListener("change", refresh);
 on("alert-close", () => { $("alert").hidden = true; });
 
+// ---------- setpoint unit ----------
+
+const perUnit = () => ($("setpoint-unit").value === "T" ? LampMagnet.B_PER_AMP_T : 1); // unit per ampere
+const setpointA = () => num("setpoint") / perUnit();
+
+function showEquivalent() {
+  const v = $("setpoint").valueAsNumber;
+  const tesla = $("setpoint-unit").value === "T";
+  const other = tesla ? `${(v / perUnit()).toFixed(3)} A` : `${(v * LampMagnet.B_PER_AMP_T).toFixed(4)} T`;
+  $("setpoint-equiv").textContent = Number.isNaN(v) ? "" : `= ${other}`;
+}
+let setpointUnit = 1;
+$("setpoint-unit").addEventListener("change", () => {
+  const el = $("setpoint");
+  const digits = $("setpoint-unit").value === "T" ? 4 : 3;
+  const amps = el.valueAsNumber / setpointUnit;
+  setpointUnit = perUnit();
+  el.max = (200 * setpointUnit).toFixed(digits);
+  el.min = -el.max;
+  el.step = 10 ** -digits;
+  if (!Number.isNaN(amps)) el.value = (amps * setpointUnit).toFixed(digits);
+  showEquivalent();
+});
+$("setpoint").addEventListener("input", showEquivalent);
+showEquivalent();
+
 // ---------- manager events ----------
 
 const listen = (type, fn) => mgr.addEventListener(type, (e) => fn(e.detail));
 listen("status", ({ text, level }) => log(text, level));
-listen("linkLost", ({ text }) => alertBanner(text));
+listen("warning", ({ text }) => alertBanner(text));
 listen("rfConnected", ({ ok }) => setConnected("rf", ok));
 listen("magConnected", ({ ok }) => setConnected("mag", ok));
 listen("matchMode", ({ mode }) => { $("match-active").textContent = mode; });
@@ -240,10 +274,20 @@ listen("recording", ({ on: isOn }) => {
     simulatedRows = $("sim").checked;
     unsaved = false;
     $("recover").hidden = true;
-    setRows([]);
-    storeDo(() => store.clear());
+    // Text typed for this recording stays; text that came with a loaded file does not.
+    const meta = fileName ? { sample: "", notes: "" } : readMeta();
+    setData({ rows: [], events: [], ...meta });
+    storeDo(async () => {
+      await store.clear();
+      await store.add({ meta });
+    });
   }
   refresh();
+});
+listen("history", (event) => {
+  events.push(event);
+  storeDo(() => store.add({ event }));
+  plot.redraw();
 });
 listen("telemetry", ({ row, cycleS, recorded, rfOk, magOk }) => {
   for (const [key, , digits] of READOUTS) readout[key].textContent = fmt(row[key], digits);
@@ -325,13 +369,18 @@ on("btn-save", async () => {
   if (!rows.length) throw new Error("No data to save.");
   const source = rows;
   let count = 0;
-  const saved = await saveFile(`${simulatedRows ? "simulation" : "scan"}_${stamp()}.csv`, "text/csv", ".csv", () => {
+  let meta;
+  const sample = $("sample").value.trim().replace(/[^\p{L}\p{N}.-]+/gu, "-").replace(/^[-.]+|-+$/g, "").slice(0, 40);
+  const saved = await saveFile(`${simulatedRows ? "simulation" : "scan"}_${sample && `${sample}_`}${stamp()}.csv`, "text/csv", ".csv", () => {
     count = source.length;
-    return new Blob([toCsv(source)], { type: "text/csv" });
+    meta = readMeta();
+    return new Blob([toCsv({ rows, events, ...meta })], { type: "text/csv" });
   });
   if (!saved) return;
   log(`Saved ${count} rows to CSV.`);
-  if (rows === source && rows.length === count && !recording) {
+  const now = readMeta();
+  const same = now.sample === meta.sample && now.notes === meta.notes;
+  if (rows === source && rows.length === count && !recording && same) {
     unsaved = false;
     await storeDo(() => store.clear());
   }
@@ -348,9 +397,89 @@ $("file").addEventListener("change", () => attempt(async () => {
   if (recording) throw new Error("Stop the recording before loading a file.");
   unsaved = false;
   simulatedRows = false;
-  setRows(loaded);
+  setData(loaded, file.name);
   log(`Loaded ${rows.length} rows from ${file.name}.`);
 }));
+
+on("btn-compare", () => $("compare-files").click());
+$("compare-files").addEventListener("change", () => attempt(async () => {
+  const files = [...$("compare-files").files];
+  $("compare-files").value = "";
+  const next = [...plot.compare];
+  for (const f of files) {
+    if (next.length === MAX_COMPARE) {
+      log(`Only ${MAX_COMPARE} files can be compared at once. ${f.name} and later files were not added.`, "error");
+      break;
+    }
+    try {
+      const { rows: r } = fromCsv(await f.text());
+      if (r.length) next.push({ name: f.name, rows: r });
+      else log(`${f.name}: no data.`, "error");
+    } catch (e) {
+      log(`${f.name}: ${e.message}`, "error");
+    }
+  }
+  showCompare(next);
+}));
+on("btn-uncompare", () => showCompare([]));
+function showCompare(files) {
+  plot.setCompare(files);
+  $("btn-uncompare").hidden = !files.length;
+  $("empty").hidden = plot.files().length > 0;
+}
+
+for (const id of ["sample", "notes"]) {
+  $(id).addEventListener("change", () => {
+    if (!rows.length && !recording) return;
+    unsaved = true;
+    if (!fileName) storeDo(() => store.add({ meta: readMeta() }));
+  });
+}
+
+// ---------- choice of curves ----------
+
+const saveCurves = () =>
+  localStorage.setItem("curves", JSON.stringify({ shown: [...plot.shown], events: plot.showEvents }));
+try {
+  const c = JSON.parse(localStorage.getItem("curves"));
+  if (c) {
+    plot.shown = new Set(c.shown);
+    plot.showEvents = c.events;
+  }
+} catch { /* keep the default */ }
+
+function checkbox(label, checked, onChange) {
+  const el = document.createElement("label");
+  el.className = "check";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = checked;
+  box.addEventListener("change", () => {
+    onChange(box.checked);
+    saveCurves();
+    sizePlot();
+  });
+  el.append(box, label);
+  $("curve-list").append(el);
+}
+function sizePlot() {
+  $("plot").parentElement.style.minHeight = `${Math.max(420, 80 + 165 * plot.panels().length)}px`;
+  plot.redraw();
+}
+for (const p of PANELS) {
+  const title = document.createElement("p");
+  title.textContent = p.title;
+  $("curve-list").append(title);
+  for (const s of p.series) {
+    checkbox(s.label, plot.shown.has(s.key), (v) => (v ? plot.shown.add(s.key) : plot.shown.delete(s.key)));
+  }
+}
+$("curve-list").append(document.createElement("hr"));
+checkbox("Event markers", plot.showEvents, (v) => { plot.showEvents = v; });
+document.addEventListener("pointerdown", (e) => {
+  if (!$("curves").contains(e.target)) $("curves").open = false;
+});
+sizePlot();
 
 on("btn-reset", () => plot.resetView());
 on("btn-png", () => saveFile(`plot_${stamp()}.png`, "image/png", ".png", () => plot.toBlob()));
@@ -362,7 +491,8 @@ window.addEventListener("beforeunload", (e) => {
 // ---------- start ----------
 
 async function offerRecovery() {
-  const old = await store.all();
+  const records = await store.all();
+  const old = records.filter((r) => !r.meta && !r.event);
   if (!old.length || recording) return;
   const when = new Date(old[0].t_epoch * 1000).toLocaleString();
   $("recover-text").textContent = `A recording from ${when} (${old.length} rows) was not saved.`;
@@ -371,7 +501,13 @@ async function offerRecovery() {
     $("recover").hidden = true;
     if (recording) return;
     simulatedRows = old[0].simulated;
-    setRows(old);
+    setData({
+      rows: old,
+      events: records.filter((r) => r.event).map((r) => r.event),
+      sample: "",
+      notes: "",
+      ...records.findLast((r) => r.meta)?.meta,
+    });
     unsaved = true;
     log(`Restored ${old.length} rows. Save them to keep them.`);
   });

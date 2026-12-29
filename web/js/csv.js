@@ -1,4 +1,5 @@
-// Same file format as the desktop app, so files open in either one.
+// The desktop app's file format plus three text columns: event, sample and notes.
+// Either app opens files from the other.
 
 import { parseNumber } from "./devices.js";
 
@@ -7,23 +8,58 @@ export const COLUMNS = [
   "Vdc_V", "RFpeak_V", "CL_permil", "CT_permil", "P_fwd_W", "P_refl_W",
   "I0_A", "I2_A", "B_T",
 ];
+const TEXT_COLUMNS = ["event", "sample", "notes"];
 
-export function toCsv(rows) {
-  const cell = (v) => (Number.isNaN(v) ? "nan" : String(v));
-  return [COLUMNS.join(","), ...rows.map((r) => COLUMNS.map((c) => cell(r[c])).join(",")), ""].join("\r\n");
+const quote = (s) => (/[",]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s);
+const oneLine = (s) => s.trim().split(/\s*[\r\n]+\s*/).join(" | ");
+
+/**
+ * Each event goes on the first row taken after it, as "12.34 s: RF ON sent", several
+ * separated by "; ". Sample and notes are on the first row only.
+ */
+export function toCsv({ rows, events = [], sample = "", notes = "" }) {
+  const lines = [[...COLUMNS, ...TEXT_COLUMNS].join(",")];
+  let e = 0;
+  rows.forEach((r, i) => {
+    const here = [];
+    const last = i === rows.length - 1;
+    while (e < events.length && (last || events[e].t <= r.elapsed_s)) {
+      here.push(`${events[e].t.toFixed(2)} s: ${oneLine(events[e].text)}`);
+      e++;
+    }
+    const cells = COLUMNS.map((c) => (Number.isNaN(r[c]) ? "nan" : String(r[c])));
+    cells.push(quote(here.join("; ")), i ? "" : quote(oneLine(sample)), i ? "" : quote(oneLine(notes)));
+    lines.push(cells.join(","));
+  });
+  return [...lines, ""].join("\r\n");
+}
+
+function split(line) {
+  if (!line.includes('"')) return line.split(",");
+  return [...line.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)]
+    .map((m) => (m[1] !== undefined ? m[1].replaceAll('""', '"') : m[2]));
 }
 
 export function fromCsv(text) {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).filter((l) => l.trim());
   if (!lines.length) throw new Error("The file is empty.");
-  const split = (l) => l.split(",").map((c) => c.trim().replace(/^"(.*)"$/, "$1"));
-  const header = split(lines[0]);
-  const index = Object.fromEntries(COLUMNS.map((c) => [c, header.indexOf(c)]));
+  const header = split(lines[0]).map((c) => c.trim());
+  const index = Object.fromEntries([...COLUMNS, ...TEXT_COLUMNS].map((c) => [c, header.indexOf(c)]));
   for (const c of COLUMNS) {
     if (index[c] < 0 && c !== "t_epoch") throw new Error(`Missing column: ${c}`);
   }
-  return lines.slice(1).map((l) => {
-    const cells = split(l);
-    return Object.fromEntries(COLUMNS.map((c) => [c, parseNumber(cells[index[c]] ?? "")]));
-  });
+  const out = { rows: [], events: [], sample: "", notes: "" };
+  for (const line of lines.slice(1)) {
+    const cells = split(line);
+    out.rows.push(Object.fromEntries(COLUMNS.map((c) => [c, parseNumber(cells[index[c]] ?? "")])));
+    for (const part of (cells[index.event] ?? "").split("; ")) {
+      const m = part.match(/^(-?[\d.]+) s: (.*)$/);
+      if (m) out.events.push({ t: Number(m[1]), text: m[2] });
+    }
+    if (out.rows.length === 1) {
+      out.sample = cells[index.sample] ?? "";
+      out.notes = cells[index.notes] ?? "";
+    }
+  }
+  return out;
 }

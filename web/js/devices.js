@@ -139,9 +139,17 @@ export class LampMagnet {
 
   async readR0A() { return parseNumber((await this.ask("R0")).slice(1)); }
   async readR2A() { return parseNumber((await this.ask("R2")).slice(1)); }
+  /** Sweep rate set in the power supply [A/min], also when set on its front panel. */
+  async readSweepRate() { return parseNumber((await this.ask("R6")).slice(1)); }
+
+  static MAX_SWEEP = 25; // A/min
+  static MAX_SWEEP_HIGH = 20; // A/min above HIGH_CURRENT_A
+  static HIGH_CURRENT_A = 10;
 
   /** Sweep-rate limit [A/min] for the last measured current. */
-  static maxSweepRate(r2A) { return Math.abs(r2A) > 10 ? 20 : 25; }
+  static maxSweepRate(r2A) {
+    return Math.abs(r2A) > LampMagnet.HIGH_CURRENT_A ? LampMagnet.MAX_SWEEP_HIGH : LampMagnet.MAX_SWEEP;
+  }
 }
 
 /** Arduino streaming the A0 voltage, one ASCII line every 100 ms. */

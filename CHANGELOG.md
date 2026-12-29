@@ -32,6 +32,10 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
+- Both versions: a magnet sweep faster than 20 A/min is slowed down automatically as it reaches 10 A
+- Both versions: `event` column in the CSV with the commands sent during the recording
+- Web version: setpoint in tesla, sample name and notes, choice of curves, event markers,
+  and comparison of several CSV files
 - Web version in `web/` (JavaScript, Web Serial), ready for GitHub Pages, with a
   simulation mode, offline use and crash recovery of recordings
 - Arduino sketch for the BUMP probe

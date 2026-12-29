@@ -2,9 +2,11 @@
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -167,6 +169,47 @@ class Worker(unittest.TestCase):
         self.assertEqual(w.auto_step, 60)
 
 
+class FakeLamp:
+    B_PER_AMP_T = 0.03
+    MAX_SWEEP, MAX_SWEEP_HIGH, HIGH_CURRENT_A = 25.0, 20.0, 10.0
+
+    def __init__(self, i, rate, reply="S"):
+        self.i, self.rate, self.reply, self.sent = i, rate, reply, []
+
+    def read_R0_A(self): return self.i
+    def read_R2_A(self): return self.i
+    def B_from_R0(self, r0): return r0 * self.B_PER_AMP_T
+    def read_sweeprate_A_per_min(self): return self.rate
+    def close(self): pass
+
+    def set_sweeprate_A_per_min(self, s):
+        self.sent.append(s)
+        if self.reply == "S":
+            self.rate = s
+        return self.reply
+
+
+class Sweep(unittest.TestCase):
+    def check(self, i, rate, reply="S"):
+        w = app.DeviceManagerWorker()
+        lamp = FakeLamp(i, rate, reply)
+        self.messages = []
+        w.status.connect(self.messages.append, Qt.DirectConnection)
+        for _ in range(3):
+            w._limit_sweep(lamp, i)
+        return lamp.sent
+
+    def test_limit(self):
+        self.assertEqual(self.check(10.5, 25.0), [20.0])
+        self.assertEqual(self.check(-10.5, 24.0), [20.0])
+        self.assertEqual(self.check(5.0, 25.0), [])
+        self.assertEqual(self.check(50.0, 12.0), [])
+        self.check(50.0, 25.0, "?S20")
+        self.assertEqual(sum("WARNING" in m for m in self.messages), 1)
+        self.check(50.0, math.nan)
+        self.assertEqual(sum("WARNING" in m for m in self.messages), 1)
+
+
 class Window(unittest.TestCase):
     def test_opens_and_closes(self):
         qt = app.QApplication.instance() or app.QApplication([])
@@ -176,6 +219,30 @@ class Window(unittest.TestCase):
         while time.time() < end:
             qt.processEvents()
         self.assertNotEqual(win.lbl_cycle.text(), "—")
+
+        # Commands end up in the saved file, and it loads again
+        def wait(s=0.5):
+            end = time.time() + s
+            while time.time() < end:
+                qt.processEvents()
+        win.worker.rf = app.RFGenerator1356("x", cmd_gap_s=0)
+        win.worker.rf.ser = FakeRF()
+        win.cmd.emit({"kind": "set_power", "power_w": 70}); wait()
+        win.cmd.emit({"kind": "start_recording"}); wait()
+        win.cmd.emit({"kind": "rf_on"}); wait()
+        win.cmd.emit({"kind": "rf_off"})
+        win.cmd.emit({"kind": "stop_recording"}); wait()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "x.csv")
+            with mock.patch.object(app.QFileDialog, "getSaveFileName", return_value=(path, "")), \
+                 mock.patch.object(app.QFileDialog, "getOpenFileName", return_value=(path, "")), \
+                 mock.patch.object(app.QMessageBox, "critical", side_effect=AssertionError):
+                win.save_csv_as()
+                before = [(r.elapsed_s, r.event) for r in win.rows]
+                win.load_csv()
+                self.assertEqual([(r.elapsed_s, r.event) for r in win.rows], before)
+        text = " ".join(e for _, e in before)
+        self.assertRegex(text, r"0\.00 s: Set before start: Power set: 70 W.* s: RF ON sent.* s: RF OFF sent")
         win.close()
         self.assertTrue(win.worker.isFinished())
 

@@ -94,6 +94,8 @@ The application enforces **software-level safety rules**.
   * **≤ 25 A/min** normally
   * **≤ 20 A/min** when |R2| > 10 A
 * User-requested values exceeding limits are **automatically clamped**
+* A faster sweep already running is **slowed down automatically** to 20 A/min as it reaches 10 A.
+  It is not sped up again. This needs the application connected and the magnet in remote control
 
 > **Note:** This software does not replace hardware interlocks or cryogenic safety systems.
 
@@ -146,6 +148,11 @@ While recording is active, the following are logged:
   * R2 current [A]
   * Magnetic field B [T]
 
+The `event` column is the history of what was sent to the instruments, for example
+`12.34 s: RF ON sent; 12.80 s: Power set: 50 W`. The first one lists the settings made before the start.
+Files from the web version also have `sample` and `notes` columns, filled in on the first row.
+Opening such a file in the desktop app and saving it again drops these two.
+
 Data can be:
 
 * Saved to CSV
@@ -165,6 +172,10 @@ It talks to the instruments through the Web Serial API.
 * Tick **Simulation** to try everything without instruments
 * It works offline after the first visit
 * CSV files are interchangeable with the desktop app
+* The setpoint can be entered in tesla. It is converted with the factor above and always sent in amperes
+* **Curves** chooses what is plotted, and shows or hides the event markers
+* **Compare CSV…** draws up to 4 other files over the current data
+* Sample and notes are saved in the CSV and restored when it is loaded
 
 **Run it locally** (opening `index.html` directly does not work):
 

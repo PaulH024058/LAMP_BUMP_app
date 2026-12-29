@@ -73,13 +73,21 @@
       <button id="btn-stop" disabled>Stop recording</button>
       <button id="btn-save">Save CSV…</button>
       <button id="btn-load">Load CSV…</button>
+      <button id="btn-compare">Compare CSV…</button>
+      <button id="btn-uncompare" hidden>End comparison</button>
       <span class="spacer"></span>
+      <details id="curves" class="menu"><summary>Curves</summary><div id="curve-list"></div></details>
       <button id="btn-reset">Reset view</button>
       <button id="btn-png">Save plot</button>
       <input type="file" id="file" accept=".csv,text/csv" hidden>
+      <input type="file" id="compare-files" accept=".csv,text/csv" multiple hidden>
+    </div>
+    <div class="meta">
+      <label for="sample">Sample</label><input id="sample" maxlength="100" autocomplete="off">
+      <label for="notes">Notes</label><textarea id="notes" rows="1" maxlength="2000"></textarea>
     </div>
     <div class="plot">
-      <canvas id="plot" role="img" aria-label="Voltages and magnetic field against time"></canvas>
+      <canvas id="plot" role="img" aria-label="Recorded values against time"></canvas>
       <div id="tooltip" hidden></div>
       <p id="empty">Start a recording to plot, or load a CSV file.<br>Drag on the plot to zoom in time, double-click to reset.</p>
     </div>
@@ -101,9 +109,10 @@
       <div class="row"><label class="grow" for="polarity">Polarity</label><select id="polarity">
         <option value="0">P0 No action</option><option value="1">P1 Positive current</option>
         <option value="2">P2 Negative current</option><option value="4">P4 Swap polarity</option></select><button id="btn-polarity">Apply</button></div>
-      <div class="row"><label class="grow" for="setpoint">Setpoint [A]</label><input type="number" id="setpoint" min="-200" max="200" step="0.001" value="0"><button id="btn-setpoint">Apply</button></div>
+      <div class="row"><label class="grow" for="setpoint">Setpoint</label><input type="number" id="setpoint" min="-200" max="200" step="0.001" value="0"><select id="setpoint-unit" aria-label="Setpoint unit"><option>A</option><option>T</option></select><button id="btn-setpoint">Apply</button></div>
+      <p class="note" id="setpoint-equiv"></p>
       <div class="row"><label class="grow" for="sweep">Sweep [A/min]</label><input type="number" id="sweep" min="0" max="1000" step="1" value="5"><button id="btn-sweep">Apply</button></div>
-      <p class="note">Limited to 25 A/min, or 20 A/min if |R2| is above 10 A when applied.</p>
+      <p class="note">Limited to 25 A/min. Above 10 A, limited to 20 A/min, and a faster sweep is slowed down automatically.</p>
       <button id="btn-goto-set" class="wide">Go to setpoint (A1)</button>
       <button id="btn-goto-zero" class="wide">Go to zero (A2)</button>
     </fieldset>
