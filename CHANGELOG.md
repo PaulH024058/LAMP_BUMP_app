@@ -32,7 +32,7 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
-- Web version in `docs/` (JavaScript, Web Serial), ready for GitHub Pages, with a
+- Web version in `web/` (JavaScript, Web Serial), ready for GitHub Pages, with a
   simulation mode, offline use and crash recovery of recordings
 - Arduino sketch for the BUMP probe
 - "Communication timing" panel: user-adjustable poll period, RF command gap and

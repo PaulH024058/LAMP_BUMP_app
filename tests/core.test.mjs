@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DeviceManager } from "../docs/js/manager.js";
-import { RFGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber } from "../docs/js/devices.js";
-import { SerialLink } from "../docs/js/links.js";
-import { SimRF, SimLamp, SimBump } from "../docs/js/sim.js";
-import { sleep } from "../docs/js/timers.js";
-import { toCsv, fromCsv, COLUMNS } from "../docs/js/csv.js";
+import { DeviceManager } from "../web/js/manager.js";
+import { RFGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber } from "../web/js/devices.js";
+import { SerialLink } from "../web/js/links.js";
+import { SimRF, SimLamp, SimBump } from "../web/js/sim.js";
+import { sleep } from "../web/js/timers.js";
+import { toCsv, fromCsv, COLUMNS } from "../web/js/csv.js";
 
 const until = async (cond, ms = 4000) => {
   for (const end = Date.now() + ms; !cond();) {

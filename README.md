@@ -156,7 +156,7 @@ Data can be:
 
 ## Web Version
 
-The `docs/` folder holds a JavaScript version that runs in the browser, with nothing to install.
+The `web/` folder holds a JavaScript version that runs in the browser, with nothing to install.
 It talks to the instruments through the Web Serial API.
 
 * **Chrome or Edge on a computer** is required to control instruments
@@ -169,12 +169,12 @@ It talks to the instruments through the Web Serial API.
 **Run it locally** (opening `index.html` directly does not work):
 
 ```bash
-python -m http.server 8000 --directory docs
+python -m http.server 8000 --directory web
 ```
 
 Then open <http://localhost:8000>.
 
-**Publish it on GitHub Pages:** Settings → Pages → Deploy from a branch, then choose the branch and the `/docs` folder.
+**Publish it on GitHub Pages:** Settings → Pages → Deploy from a branch, then choose the branch and the `/ (root)` folder. The `index.html` in the main folder sends visitors to `web/`.
 
 **Run the tests** (Node.js 22 or newer, no packages to install):
 
