@@ -44,5 +44,9 @@ All notable changes to this project are documented in this file.
   RF command gap (replaces the scattered hard-coded 0.2 s / 0.05 s pauses)
 
 ### Fixed
+- Desktop app: BUMP field values lagged further and further behind; the newest value is now used
+- Desktop app: a quick second click replaced the first command; commands are now queued,
+  with RF OFF and Hold sent first
+- Desktop app: the computer matching optimizer stayed on the last point tried instead of the best one
 - README described the wrong Arduino sketch for BUMP (StandardFirmata)
 - Syntax error in main window setup (`setHandleWidth(8)p`)

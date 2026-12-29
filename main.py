@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 import serial
 import serial.tools.list_ports
 import threading
+from collections import deque
 
 
 from PySide6.QtWidgets import QSplashScreen
@@ -246,9 +247,15 @@ class BumpMagnetController:
       Icoil = (V_A0 - 2.462) / 0.06365
       B     = Icoil*0.0189 + 0.0037
     """
+    MAX_AGE_S = 1.0  # older values are not reported
+
     def __init__(self, port: str):
         self.port = port
         self.ser: Optional[serial.Serial] = None
+        self._rx = b""
+        self._synced = False      # False until the first line end: that line may be cut
+        self._latest_v = math.nan
+        self._latest_t = 0.0
 
         self.v_offset = 2.462
         self.v_to_i = 0.06365
@@ -273,21 +280,41 @@ class BumpMagnetController:
             self.ser = None
             time.sleep(0.2)
 
+    def _take(self, data: bytes):
+        """Adds received bytes and keeps the newest valid voltage."""
+        self._rx += data
+        *lines, self._rx = self._rx.split(b"\n")
+        if lines and not self._synced:
+            self._synced = True
+            lines = lines[1:]
+        for line in lines:
+            try:
+                v = float(line.decode("ascii", errors="ignore").strip())
+            except ValueError:
+                continue
+            if 0.0 <= v <= 5.1:
+                self._latest_v = v
+                self._latest_t = time.time()
+
     def read_B_T(self) -> float:
+        """
+        Field from the newest line. The Arduino sends faster than we poll, so reading
+        one line per call would fall further and further behind.
+        """
         if not self.ser:
             return math.nan
         try:
-            line = self.ser.readline().decode("ascii", errors="ignore").strip()
-            if not line:
-                return math.nan
-            v = float(line)
+            self._take(self.ser.read_all() or b"")
+            deadline = time.time() + self.MAX_AGE_S
+            while time.time() - self._latest_t > self.MAX_AGE_S:
+                if time.time() > deadline:
+                    return math.nan
+                self._take(self.ser.readline())
 
-            icoil = (v - self.v_offset) / self.v_to_i
-            b = icoil * self.i_to_b + self.b_offset
-            return b
+            icoil = (self._latest_v - self.v_offset) / self.v_to_i
+            return icoil * self.i_to_b + self.b_offset
         except Exception:
             return math.nan
-
 
 
 # --------------------------
@@ -445,7 +472,10 @@ class DeviceManagerWorker(QThread):
         self._mag_last_ok = None
         self._comm_grace_s = 2.0
 
-        self._pending_cmd: Optional[Dict[str, Any]] = None
+        # Filled by the GUI thread, emptied by this one
+        self._cmds: deque = deque()
+        self._cmds_lock = threading.Lock()
+        self._cmd_event = threading.Event()
 
         # RF matching mode
         self._match_mode = "Manual"
@@ -464,10 +494,38 @@ class DeviceManagerWorker(QThread):
 
     def stop(self):
         self._running = False
+        self._cmd_event.set()  # do not sit out a long wait
 
     @Slot(object)
     def queue_command(self, cmd: Dict[str, Any]):
-        self._pending_cmd = cmd
+        """
+        Commands run in order. RF OFF and Hold go first, and drop the waiting
+        commands they contradict.
+        """
+        with self._cmds_lock:
+            if self._is_urgent(cmd):
+                drop = "rf_on" if cmd["kind"] == "rf_off" else "mag_activity"
+                self._cmds = deque(c for c in self._cmds if c["kind"] != drop)
+                self._cmds.appendleft(cmd)
+            else:
+                self._cmds.append(cmd)
+            self._cmd_event.set()
+
+    @staticmethod
+    def _is_urgent(cmd: Dict[str, Any]) -> bool:
+        return cmd["kind"] == "rf_off" or (cmd["kind"] == "mag_activity" and int(cmd["a"]) == 0)
+
+    def _next_cmd(self, urgent_only: bool = False) -> Optional[Dict[str, Any]]:
+        with self._cmds_lock:
+            if self._cmds and (not urgent_only or self._is_urgent(self._cmds[0])):
+                return self._cmds.popleft()
+            if not self._cmds:
+                self._cmd_event.clear()
+            return None
+
+    def _apply_cmds(self, urgent_only: bool = False):
+        while (cmd := self._next_cmd(urgent_only)) is not None:
+            self._apply_cmd(cmd)
 
     def _emit_comm_health(self):
         now = time.time()
@@ -620,8 +678,8 @@ class DeviceManagerWorker(QThread):
         self._auto_last = now
 
         pr0 = self.rf.read_reflected_power_W()
-        if is_nan(pr0):
-            return
+        if is_nan(pr0) or pr0 <= 0:
+            return  # no reading, already matched, or RF off
 
         ct = self.rf.read_ct_permil()
         cl = self.rf.read_cl_permil()
@@ -635,32 +693,33 @@ class DeviceManagerWorker(QThread):
         best_cl = self._auto_cl
         step = int(self.auto_step)
 
-        def try_set(ct_try, cl_try):
-            ct_try = max(0, min(int(ct_try), 1000))
-            cl_try = max(0, min(int(cl_try), 1000))
-            self.rf.set_ct_cl(ct_try, cl_try)
-            time.sleep(0.10)  # let the matchbox settle before measuring
-            pr = self.rf.read_reflected_power_W()
-            return pr, ct_try, cl_try
+        at_ct, at_cl = best_ct, best_cl
 
-        for dct in (+step, -step):
-            pr, ctt, cll = try_set(self._auto_ct + dct, self._auto_cl)
-            if (not is_nan(pr)) and pr < best_pr:
-                best_pr, best_ct, best_cl = pr, ctt, cll
+        # One axis at a time: CT, then CL from the best CT
+        for axis in ("CT", "CL"):
+            base_ct, base_cl = best_ct, best_cl
+            for d in (+step, -step):
+                if self._cmd_event.is_set():
+                    break  # a command is waiting
+                at_ct = max(0, min(base_ct + (d if axis == "CT" else 0), 1000))
+                at_cl = max(0, min(base_cl + (d if axis == "CL" else 0), 1000))
+                self.rf.set_ct_cl(at_ct, at_cl)
+                time.sleep(0.10)  # let the matchbox settle before measuring
+                pr = self.rf.read_reflected_power_W()
+                if (not is_nan(pr)) and pr < best_pr:
+                    best_pr, best_ct, best_cl = pr, at_ct, at_cl
 
-        if best_ct != self._auto_ct or best_cl != self._auto_cl:
+        # RF OFF or Hold must not wait for the move below
+        interrupted = self._cmd_event.is_set()
+        self._apply_cmds(urgent_only=True)
+
+        # Always finish on the best point, not on the last one tried
+        if (at_ct, at_cl) != (best_ct, best_cl):
             self.rf.set_ct_cl(best_ct, best_cl)
-            self._auto_ct, self._auto_cl = best_ct, best_cl
+        self._auto_ct, self._auto_cl = best_ct, best_cl
 
-        for dcl in (+step, -step):
-            pr, ctt, cll = try_set(self._auto_ct, self._auto_cl + dcl)
-            if (not is_nan(pr)) and pr < best_pr:
-                best_pr, best_ct, best_cl = pr, ctt, cll
-
-        if best_ct != self._auto_ct or best_cl != self._auto_cl:
-            self.rf.set_ct_cl(best_ct, best_cl)
-            self._auto_ct, self._auto_cl = best_ct, best_cl
-
+        if interrupted:
+            return
         if best_pr >= pr0:
             self.auto_step = max(self.auto_min_step, step // 2)
 
@@ -670,11 +729,7 @@ class DeviceManagerWorker(QThread):
             raise RuntimeError("LAMP magnet not connected")
         return self.mag_lamp
 
-    def _apply_cmd(self):
-        if not self._pending_cmd:
-            return
-        cmd = self._pending_cmd
-        self._pending_cmd = None
+    def _apply_cmd(self, cmd: Dict[str, Any]):
         kind = cmd.get("kind")
 
         try:
@@ -703,9 +758,12 @@ class DeviceManagerWorker(QThread):
                 self.rf.rf_on()
                 self.status.emit("RF ON sent")
 
-            elif kind == "rf_off" and self.rf:
-                self.rf.rf_off()
-                self.status.emit("RF OFF sent")
+            elif kind == "rf_off":
+                if self.rf:
+                    self.rf.rf_off()
+                    self.status.emit("RF OFF sent")
+                else:
+                    self.status.emit("RF OFF not sent: RF generator not connected")
 
             elif kind == "set_power" and self.rf:
                 self.rf.set_power_w(int(cmd["power_w"]))
@@ -810,16 +868,19 @@ class DeviceManagerWorker(QThread):
         last = time.time()
 
         while self._running:
-            self._apply_cmd()
+            self._apply_cmds()
 
             if self._match_mode == "Automatic (Computer)":
                 self._autotune_step()
 
+            # Wait for the next cycle, waking up for commands
+            while self._running:
+                remaining = self.poll_period_s - (time.time() - last)
+                if remaining <= 0.0:
+                    break
+                if self._cmd_event.wait(remaining):
+                    self._apply_cmds()
             t = time.time()
-            dt = t - last
-            if dt < self.poll_period_s:
-                time.sleep(max(0.0, self.poll_period_s - dt))
-                t = time.time()
             cycle_s = t - last  # actual time between telemetry samples
             last = t
 
@@ -830,10 +891,15 @@ class DeviceManagerWorker(QThread):
             if self.rf:
                 try:
                     Vdc = self.rf.read_vdc_V()
+                    self._apply_cmds(urgent_only=True)
                     RFpeak = self.rf.read_rfpeak_V()
+                    self._apply_cmds(urgent_only=True)
                     CL = self.rf.read_cl_permil()
+                    self._apply_cmds(urgent_only=True)
                     CT = self.rf.read_ct_permil()
+                    self._apply_cmds(urgent_only=True)
                     Pfwd = self.rf.read_forward_power_W()
+                    self._apply_cmds(urgent_only=True)
                     Prefl = self.rf.read_reflected_power_W()
                     if any(not is_nan(v) for v in (Vdc, RFpeak, CL, CT, Pfwd, Prefl)):
                         self._rf_last_ok = time.time()

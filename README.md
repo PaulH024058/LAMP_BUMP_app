@@ -182,6 +182,12 @@ Then open <http://localhost:8000>.
 node --test
 ```
 
+The desktop app has its own tests, which use fake serial ports:
+
+```bash
+python -m unittest discover tests
+```
+
 ### Safety notes for the web version
 
 * RF OFF and Hold go out ahead of waiting commands, and cancel a waiting RF ON or Go to
