@@ -3,7 +3,7 @@
 // "autoPc", "warning", "history" as events with the payload in event.detail.
 
 import { mono, sleep, after } from "./timers.js";
-import { RFGenerator, LampMagnet, BumpMagnet, decodeLampStatus } from "./devices.js";
+import { RFGenerator, CitoGenerator, LampMagnet, BumpMagnet, decodeLampStatus } from "./devices.js";
 
 const COMM_GRACE_S = 2;
 const AUTO_MIN_STEP = 1;
@@ -78,7 +78,13 @@ export class DeviceManager extends EventTarget {
         this.auto.abort++;
         this._guard(cmd, async () => {
           if (!this.rf) return this._status("RF OFF not sent: RF generator not connected", "error");
-          await this.rf.rfOff();
+          try {
+            await this.rf.rfOff();
+          } catch (e) {
+            this._event(`RF OFF not confirmed: ${e.message}`, "error");
+            this._emit("warning", { which: "rf", text: "RF OFF was not confirmed. RF may still be ON: switch it off on the generator." });
+            return;
+          }
           this._event("RF OFF sent", "info", "rf.on");
         });
         return;
@@ -135,6 +141,11 @@ export class DeviceManager extends EventTarget {
     return this.rf;
   }
 
+  _needMatchbox() {
+    if (!this._needRf().hasMatchbox) throw new Error("no matchbox control with this RF generator");
+    return this.rf;
+  }
+
   _needLamp() {
     if (!this.lamp) throw new Error("LAMP magnet not connected");
     return this.lamp;
@@ -178,11 +189,12 @@ export class DeviceManager extends EventTarget {
           this._status("CL/CT write ignored (not in Manual mode)", "error");
           return;
         }
-        await this._needRf().setCtCl(cmd.ct, cmd.cl);
+        await this._needMatchbox().setCtCl(cmd.ct, cmd.cl);
         this._event(`Manual CT/CL set: CT=${cmd.ct} ‰, CL=${cmd.cl} ‰`, "info", "rf.ctcl");
         return;
 
       case "auto_pc_start":
+        this._needMatchbox();
         if (this.matchMode !== "Automatic (Computer)") {
           this._status("Auto(Computer) start ignored (mode not applied)", "error");
           return;
@@ -227,21 +239,27 @@ export class DeviceManager extends EventTarget {
 
   // ---------- connections ----------
 
-  async _connectRf({ link, label, addr_mb }) {
+  async _connectRf({ mode = "RF", link, label, addr_mb }) {
     await this._disconnectRf(true);
-    const rf = new RFGenerator(link, { addrMb: addr_mb, gapS: this.rfGapS });
+    const cito = mode === "CITO";
+    const rf = cito ? new CitoGenerator(link, { gapS: this.rfGapS })
+      : new RFGenerator(link, { addrMb: addr_mb, gapS: this.rfGapS });
     link.onLost = () => this._lost("rf", rf);
+    let name;
     try {
-      await rf.open();
+      name = await rf.open();
     } catch (e) {
       await rf.close().catch(() => {});
       this._emit("rfConnected", { ok: false });
-      this._status(`RF connect failed: ${e.message}`, "error");
+      const hint = cito ? ". Check the cable, and that the baud rate and parity are those set in the generator." : "";
+      this._status(`RF connect failed: ${e.message}${hint}`, "error");
       return;
     }
     this.rf = rf;
     this._emit("rfConnected", { ok: true });
-    this._event(`RF connected on ${label} (MB addr 0x${addr_mb.toString(16).padStart(2, "0")})`);
+    const mb = cito ? "" : ` (MB addr 0x${addr_mb.toString(16).padStart(2, "0")})`;
+    this._event(`RF connected on ${label}${mb}`);
+    this.settings.set("rf.generator", `RF generator: ${name}`);
   }
 
   async _disconnectRf(quiet = false) {
@@ -275,6 +293,7 @@ export class DeviceManager extends EventTarget {
       if (!Number.isNaN(r2)) this.lastR2 = r2;
     } else {
       this.bump = mag;
+      this.bumpReported = false;
     }
     this._emit("magConnected", { ok: true, mode });
     this._event(`Magnet ${mode} connected on ${label}`);
@@ -333,7 +352,7 @@ export class DeviceManager extends EventTarget {
   }
 
   async _setMatchMode(mode) {
-    const rf = this._needRf();
+    const rf = this._needMatchbox();
     if (mode === "Automatic") {
       this._setAuto(false);
       await rf.setMatchboxMode(2);
@@ -506,12 +525,7 @@ export class DeviceManager extends EventTarget {
     const { rf, lamp, bump } = this;
     if (rf) {
       try {
-        t.Vdc_V = await rf.readVdcV();
-        t.RFpeak_V = await rf.readRfPeakV();
-        t.CL_permil = await rf.readClPermil();
-        t.CT_permil = await rf.readCtPermil();
-        t.P_fwd_W = await rf.readForwardW();
-        t.P_refl_W = await rf.readReflectedW();
+        await rf.readInto(t);
       } catch { /* shown by the communication light */ }
       if (this.rf === rf && anyNumber(t.Vdc_V, t.RFpeak_V, t.CL_permil, t.CT_permil, t.P_fwd_W, t.P_refl_W)) {
         this.rfLastOk = mono();
@@ -530,6 +544,11 @@ export class DeviceManager extends EventTarget {
     } else if (bump) {
       t.B_T = bump.readB();
       if (!Number.isNaN(t.B_T)) this.magLastOk = mono();
+      const problem = bump.problem();
+      if (problem && !this.bumpReported) {
+        this.bumpReported = true;
+        this._status(`${problem} Disconnect, then use "Upload sketch".`, "error");
+      }
     }
 
     // Long command gaps make long cycles; do not call that a lost link.

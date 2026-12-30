@@ -104,6 +104,8 @@ export class SerialLink extends ByteLink {
     if (!this.closing) this.onLost?.();
   }
 
+  setSignals(signals) { return this.port.setSignals(signals); }
+
   async write(bytes) {
     await this.writer.write(Uint8Array.from(bytes));
   }

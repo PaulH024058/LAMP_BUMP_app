@@ -4,6 +4,7 @@ import { mono, sleep } from "./timers.js";
 
 export const SERIAL_OPTIONS = {
   RF: { baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" },
+  CITO: { baudRate: 115200, dataBits: 8, stopBits: 1, parity: "even", flowControl: "none" },
   LAMP: { baudRate: 9600, dataBits: 8, stopBits: 2, parity: "none", flowControl: "none" },
   BUMP: { baudRate: 115200, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" },
 };
@@ -51,6 +52,7 @@ export class CommandLane {
 
 /** 5-byte protocol: [ADDR][FUNC][DATA_HI][DATA_LO][XOR of the first four]. */
 export class RFGenerator {
+  hasMatchbox = true;
   static ADDR_GEN = 0x00;
   static REPLY_TIMEOUT_MS = 100;
 
@@ -65,8 +67,21 @@ export class RFGenerator {
     return [...f, f[0] ^ f[1] ^ f[2] ^ f[3]];
   }
 
-  open() { return this.link.open(); }
+  async open() {
+    await this.link.open();
+    return "13.56 MHz";
+  }
   close() { return this.link.close(); }
+
+  /** Fills in the RF columns of a telemetry row. */
+  async readInto(row) {
+    row.Vdc_V = await this.readVdcV();
+    row.RFpeak_V = await this.readRfPeakV();
+    row.CL_permil = await this.readClPermil();
+    row.CT_permil = await this.readCtPermil();
+    row.P_fwd_W = await this.readForwardW();
+    row.P_refl_W = await this.readReflectedW();
+  }
 
   _read(addr, func) {
     return this.lane.run(async () => {
@@ -103,6 +118,127 @@ export class RFGenerator {
     await sleep(250);
     await this._write(this.addrMb, 0x46, clampInt(cl, 0, 1000));
     await sleep(250);
+  }
+}
+
+export function crc16(bytes) { // Modbus polynomial, but starting from 0
+  let crc = 0;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let i = 0; i < 8; i++) crc = crc & 1 ? (crc >> 1) ^ 0xa001 : crc >> 1;
+  }
+  return crc;
+}
+
+/**
+ * Comet cito generator over RS-232. The protocol comes from the open-source InstrumentKit
+ * driver, which was tested on a cito Plus 1310 (13.56 MHz), not on the 60 MHz model.
+ * Read:  [0A][41][parameter, 2 bytes][00 01][CRC]        -> [0A][41][n][n bytes][CRC]
+ * Write: [0A][42][parameter, 2 bytes][value, 4 bytes][CRC] -> the same bytes back
+ * Refused: [0A][other function][reason][CRC]
+ */
+export class CitoGenerator {
+  static ADDR = 0x0a;
+  static MAX_W = 600;
+  static REPLY_TIMEOUT_MS = 300;
+  static PARAM = { NAME: 10, RF: 1001, POWER_MW: 1206, FORWARD_MW: 8021, REFLECTED_MW: 8022 };
+  static REASONS = {
+    0x01: "unknown parameter", 0x04: "invalid value", 0x05: "parameter not writable",
+    0x06: "parameter not readable", 0x07: "stop", 0x08: "not allowed", 0x09: "wrong data type",
+    0x0a: "internal error", 0x0b: "value too high", 0x0c: "value too low",
+  };
+  hasMatchbox = false;
+
+  constructor(link, { gapS = 0 } = {}) {
+    this.link = link;
+    this.lane = new CommandLane(gapS);
+  }
+
+  static frame(body) {
+    const crc = crc16(body);
+    return [...body, crc & 0xff, crc >> 8];
+  }
+
+  /** Checks that a generator answers, and resolves to its name. */
+  async open() {
+    await this.link.open();
+    await this._readNumber(CitoGenerator.PARAM.FORWARD_MW);
+    let name = "";
+    try {
+      name = String.fromCharCode(...await this._read(CitoGenerator.PARAM.NAME)).replace(/[^ -~]/g, "").trim();
+    } catch { /* only a label */ }
+    return `Comet cito${name && ` "${name}"`}`;
+  }
+  close() { return this.link.close(); }
+
+  async readInto(row) {
+    row.P_fwd_W = await this.readForwardW();
+    row.P_refl_W = await this.readReflectedW();
+  }
+
+  /** Sends one request and resolves to the checked reply. replyLength(third byte) is the whole length. */
+  async _exchange(body, replyLength) {
+    const { ADDR, REPLY_TIMEOUT_MS, REASONS } = CitoGenerator;
+    this.link.flush();
+    await this.link.write(CitoGenerator.frame(body));
+    const head = await this.link.readBytes(3, REPLY_TIMEOUT_MS);
+    if (!head.length) throw new Error("the generator did not answer");
+    const refused = head[1] !== body[1];
+    const rest = head.length === 3 ? await this.link.readBytes((refused ? 5 : replyLength(head[2])) - 3, REPLY_TIMEOUT_MS) : [];
+    const r = [...head, ...rest];
+    // The CRC of a message followed by its own CRC is zero
+    if (r.length < 5 || head[0] !== ADDR || crc16(r) !== 0) throw new Error("the generator's answer was not understood");
+    if (refused) throw new Error(`the generator refused: ${REASONS[head[2]] ?? `reason ${head[2]}`}`);
+    return r;
+  }
+
+  _read(param) {
+    return this.lane.run(async () => {
+      const r = await this._exchange([CitoGenerator.ADDR, 0x41, param >> 8, param & 0xff, 0, 1], (n) => n + 5);
+      return r.slice(3, -2);
+    });
+  }
+
+  async _readNumber(param) {
+    return (await this._read(param)).reduce((n, b) => n * 256 + b, 0);
+  }
+
+  /** Resolves to false if the command was cancelled before being sent. Throws if not confirmed. */
+  async _write(param, value, opts) {
+    const body = [CitoGenerator.ADDR, 0x42, param >> 8, param & 0xff,
+      (value >>> 24) & 0xff, (value >>> 16) & 0xff, (value >>> 8) & 0xff, value & 0xff];
+    const sent = await this.lane.run(async () => {
+      const r = await this._exchange(body, () => body.length + 2);
+      if (body.some((b, i) => b !== r[i])) throw new Error("the generator confirmed something else");
+      return true;
+    }, opts);
+    return sent === true;
+  }
+
+  async _watts(param) {
+    try {
+      return await this._readNumber(param) / 1000;
+    } catch {
+      return NaN;
+    }
+  }
+
+  readForwardW() { return this._watts(CitoGenerator.PARAM.FORWARD_MW); }
+  readReflectedW() { return this._watts(CitoGenerator.PARAM.REFLECTED_MW); }
+
+  rfOn(opts) { return this._write(CitoGenerator.PARAM.RF, 1, opts); }
+  async rfOff() {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this._write(CitoGenerator.PARAM.RF, 0, { urgent: true });
+      } catch (e) {
+        if (attempt === 3) throw e;
+      }
+    }
+  }
+  setPowerW(w) {
+    if (!(w >= 0 && w <= CitoGenerator.MAX_W)) throw new Error(`Power must be from 0 to ${CitoGenerator.MAX_W} W`);
+    return this._write(CitoGenerator.PARAM.POWER_MW, Math.round(w * 1000));
   }
 }
 
@@ -196,6 +332,8 @@ export class BumpMagnet {
     this.link = link;
     this.bootMs = bootMs;
     this.latest = null;
+    this.bootBytes = 0;
+    this.other = ""; // last thing received that is not a voltage
   }
 
   static fieldFromVolts(v) {
@@ -205,17 +343,33 @@ export class BumpMagnet {
   async open() {
     await this.link.open();
     await sleep(this.bootMs); // opening the port resets the Arduino
+    this.bootBytes = this.link.rx.length;
     this.link.flush();
     this.running = true;
+    this.openedAt = mono();
     this._listen();
   }
 
   async _listen() {
     await this.link.readLine(1000); // may be cut by the flush
     while (this.running) {
-      const v = parseNumber(await this.link.readLine(1000));
+      const line = await this.link.readLine(1000);
+      const v = parseNumber(line);
       if (v >= 0 && v <= 5.1) this.latest = { v, t: mono() };
+      // Bytes without any line end are not the sketch's either
+      else this.other = line || String.fromCharCode(...this.link.rx) || this.other;
     }
+  }
+
+  /** Why no voltage has ever arrived, or "" if one has or it is too early to tell. */
+  problem() {
+    if (this.latest || mono() - this.openedAt < 3) return "";
+    if (this.other) {
+      const shown = this.other.slice(0, 30).replace(/[^ -~]/g, "\u00b7");
+      return `The Arduino sends something other than voltages ("${shown}"). It probably runs another sketch.`;
+    }
+    if (this.bootBytes) return "The Arduino sent something when it started, then nothing. It probably runs another sketch.";
+    return "The port is open but nothing arrives. The sketch is not on the Arduino, or this is not the Arduino's port.";
   }
 
   async close() {

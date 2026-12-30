@@ -1,6 +1,7 @@
 import { useWorkerTimers } from "./timers.js";
 import { SerialLink } from "./links.js";
-import { SERIAL_OPTIONS, LampMagnet } from "./devices.js";
+import { SERIAL_OPTIONS, LampMagnet, CitoGenerator } from "./devices.js";
+import { uploadSketch } from "./uploader.js";
 import { DeviceManager } from "./manager.js";
 import { simLink } from "./sim.js";
 import { LivePlot, PANELS, MAX_COMPARE } from "./plot.js";
@@ -91,6 +92,14 @@ for (const [id, [key, def]] of Object.entries(TIMING)) {
   $(id).value = localStorage.getItem(`timing/${key}`) ?? def;
   if (!$(id).checkValidity() || $(id).value === "") $(id).value = def;
 }
+for (const id of ["rf-mode", "cito-baud", "cito-parity"]) {
+  const saved = localStorage.getItem(id);
+  if ([...$(id).options].some((o) => o.value === saved)) $(id).value = saved;
+  $(id).addEventListener("change", () => {
+    localStorage.setItem(id, $(id).value);
+    refresh();
+  });
+}
 const readTiming = () => Object.fromEntries(Object.entries(TIMING).map(([id, [key]]) => [key, num(id)]));
 
 // ---------- setup ----------
@@ -133,7 +142,13 @@ function refresh() {
   }
   $("rf-controls").disabled = !connected.rf;
   $("btn-rf-off").disabled = !connected.rf;
-  $("mb-addr").disabled = connected.rf || connecting.rf;
+  for (const id of ["rf-mode", "mb-addr", "cito-baud", "cito-parity"]) $(id).disabled = connected.rf || connecting.rf;
+  const cito = $("rf-mode").value === "CITO";
+  $("mb-options").hidden = $("match-controls").hidden = cito;
+  $("cito-options").hidden = !cito;
+  $("power").max = cito ? CitoGenerator.MAX_W : 5000;
+  $("bump-options").hidden = $("mag-mode").value !== "BUMP";
+  $("btn-upload").disabled = connected.mag || connecting.mag || $("sim").checked;
   const lamp = connected.mag && $("mag-mode").value === "LAMP";
   $("lamp-controls").disabled = !lamp;
   $("btn-hold").disabled = !lamp;
@@ -176,11 +191,44 @@ async function choosePort(which) {
   return true;
 }
 
+const serialOptions = (type) => (type === "CITO"
+  ? { ...SERIAL_OPTIONS.CITO, baudRate: Number($("cito-baud").value), parity: $("cito-parity").value }
+  : SERIAL_OPTIONS[type]);
+
+async function upload() {
+  if (!ports.mag && !(await choosePort("mag"))) return;
+  const port = ports.mag;
+  const go = await ask(`Replace the program on the Arduino on "${portLabel(port)}" with the BUMP sketch? Only for an Arduino Uno R3. `
+    + "Make sure this port is the Arduino and not another instrument.", "Upload");
+  if (!go) return;
+  connecting.mag = true;
+  refresh();
+  const note = $("upload-note");
+  const before = note.textContent;
+  note.textContent = "Uploading: waiting for the Arduino…";
+  let done = false;
+  try {
+    await uploadSketch(
+      (baudRate) => new SerialLink(port, { ...SERIAL_OPTIONS.BUMP, baudRate }),
+      (part) => { note.textContent = `Uploading: ${Math.round(part * 100)} %. Do not unplug.`; },
+    );
+    done = true;
+    log("Sketch uploaded and checked.");
+  } catch (e) {
+    log(`Upload failed. ${e.message}`, "error");
+  } finally {
+    note.textContent = before;
+    connecting.mag = false;
+    refresh();
+  }
+  if (done) await connect("mag");
+}
+
 async function connect(which) {
-  const type = which === "rf" ? "RF" : $("mag-mode").value;
+  const type = $(`${which}-mode`).value;
   const sim = $("sim").checked;
   let addr = 0;
-  if (which === "rf") {
+  if (type === "RF") {
     const text = $("mb-addr").value.trim();
     if (!/^[0-9a-f]{1,2}$/i.test(text)) throw new Error("Matchbox address must be hexadecimal, 00 to FF.");
     addr = parseInt(text, 16);
@@ -192,11 +240,12 @@ async function connect(which) {
     kind: `connect_${which}`,
     mode: type,
     addr_mb: addr,
-    link: sim ? simLink(type) : new SerialLink(ports[which], SERIAL_OPTIONS[type]),
+    link: sim ? simLink(type) : new SerialLink(ports[which], serialOptions(type)),
     label: sim ? "simulated port" : portLabel(ports[which]),
   });
 }
 
+on("btn-upload", upload);
 on("btn-rf-port", () => choosePort("rf"));
 on("btn-mag-port", () => choosePort("mag"));
 on("btn-rf-connect", () => connect("rf"));
@@ -230,6 +279,7 @@ on("btn-goto-zero", () => mgr.send({ kind: "mag_activity", a: 2 }));
 
 $("match").addEventListener("change", refresh);
 $("sim").addEventListener("change", refresh);
+$("mag-mode").addEventListener("change", refresh);
 on("btn-quench", () => mgr.lamp?.link.quench?.());
 on("alert-close", () => { $("alert").hidden = true; });
 
@@ -509,7 +559,7 @@ on("btn-reset", () => plot.resetView());
 on("btn-png", () => saveFile(`plot_${stamp()}.png`, "image/png", ".png", () => plot.toBlob()));
 
 window.addEventListener("beforeunload", (e) => {
-  if (connected.rf || connected.mag || recording || unsaved) e.preventDefault();
+  if (connected.rf || connected.mag || connecting.mag || recording || unsaved) e.preventDefault();
 });
 
 // ---------- start ----------

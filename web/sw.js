@@ -3,7 +3,7 @@
 const CACHE = "plasma-control";
 const FILES = [
   "./", "style.css", "favicon.ico", "manifest.webmanifest", "img/icon_256.png",
-  ...["app", "csv", "devices", "links", "manager", "plot", "sim", "store", "timer-worker", "timers"].map((f) => `js/${f}.js`),
+  ...["app", "bump-firmware", "csv", "devices", "links", "manager", "plot", "sim", "store", "timer-worker", "timers", "uploader"].map((f) => `js/${f}.js`),
 ];
 
 self.addEventListener("install", (e) => {

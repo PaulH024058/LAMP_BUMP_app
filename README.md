@@ -177,6 +177,13 @@ It talks to the instruments through the Web Serial API.
 * **LAMP status** shows quench and faults, limits, clamped output, control state and switch heater, as
   reported by the power supply. A quench raises an alarm with the trip current. If the supply is clamped,
   as after power-up, send Hold before Go to setpoint
+* **RF generator type**: 13.56 MHz with matchbox, or 60 MHz Comet cito (RS-232, up to 600 W: RF ON/OFF,
+  power, forward and reflected power). The cito protocol comes from the open-source
+  [InstrumentKit](https://github.com/instrumentkit/InstrumentKit) driver for the cito Plus 1310 and **has not been
+  checked on the 60 MHz model**. Baud rate and parity must match those set in the generator
+* **Upload sketch** (magnet type BUMP) writes the BUMP sketch to an Arduino Uno R3, without the Arduino IDE.
+  It holds a compiled copy: after changing the sketch, `web/js/bump-firmware.js` must be updated too
+* If BUMP connects but no voltage arrives, **Messages** says what the Arduino sent instead
 * **Compare CSV…** draws up to 4 other files over the current data
 * Sample and notes are saved in the CSV and restored when it is loaded
 
@@ -225,6 +232,8 @@ pip install pyside6 matplotlib pyserial pandas mplcursors pyfirmata pillow
 
 1. Open `arduino/bump_a0_streamer/bump_a0_streamer.ino` in the Arduino IDE
 2. Upload to Arduino Uno
+
+Or use **Upload sketch** in the web version (Uno R3).
 
 ---
 

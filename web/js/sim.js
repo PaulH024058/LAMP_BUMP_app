@@ -2,7 +2,7 @@
 // and the tests go through the same device code as the hardware.
 
 import { ByteLink } from "./links.js";
-import { RFGenerator } from "./devices.js";
+import { RFGenerator, CitoGenerator, crc16 } from "./devices.js";
 import { after, mono } from "./timers.js";
 
 class SimLink extends ByteLink {
@@ -63,6 +63,35 @@ export class SimRF extends SimLink {
       return;
     }
     this.reply(f);
+  }
+}
+
+export class SimCito extends SimLink {
+  constructor() {
+    super();
+    this.params = { 1001: 0, 1206: 0 };
+  }
+
+  receive(f) {
+    this.log.push(f);
+    if (crc16(f) !== 0 || f[0] !== CitoGenerator.ADDR) return; // as if not understood
+    const param = (f[2] << 8) | f[3];
+    const answer = (...body) => this.reply(CitoGenerator.frame([f[0], ...body]));
+    if (f[1] === 0x42) {
+      const value = f.slice(4, 8).reduce((n, b) => n * 256 + b, 0);
+      if (!(param in this.params)) return answer(0xc2, 0x01);
+      if (param === 1206 && value > CitoGenerator.MAX_W * 1000) return answer(0xc2, 0x0b);
+      this.params[param] = value;
+      return this.reply(f);
+    }
+    if (param === 10) {
+      const name = [..."Simulated cito"].map((c) => c.charCodeAt(0));
+      return answer(0x41, name.length, ...name);
+    }
+    const fwd = this.params[1001] ? this.params[1206] : 0;
+    const v = { 8021: fwd, 8022: Math.round(fwd * 0.03), ...this.params }[param];
+    if (v === undefined) return answer(0xc1, 0x01);
+    return answer(0x41, 4, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
   }
 }
 
@@ -145,4 +174,4 @@ export class SimBump extends SimLink {
   }
 }
 
-export const simLink = (type) => new { RF: SimRF, LAMP: SimLamp, BUMP: SimBump }[type]();
+export const simLink = (type) => new { RF: SimRF, CITO: SimCito, LAMP: SimLamp, BUMP: SimBump }[type]();

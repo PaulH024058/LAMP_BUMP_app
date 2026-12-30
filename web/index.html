@@ -29,9 +29,17 @@
 <main>
   <div class="panel">
     <section>
-      <h2>RF generator (13.56 MHz) <span id="led-rf" class="led">No comm</span></h2>
+      <h2>RF generator <span id="led-rf" class="led">No comm</span></h2>
+      <div class="row"><label class="grow" for="rf-mode">Type</label><select id="rf-mode"><option value="RF">13.56 MHz</option><option value="CITO">60 MHz Comet cito</option></select></div>
       <div class="row"><span class="grow port" id="rf-port">No port chosen</span><button id="btn-rf-port">Choose port…</button></div>
-      <div class="row"><label class="grow" for="mb-addr">Matchbox addr (hex)</label><input id="mb-addr" value="01" maxlength="2" size="4" autocomplete="off"></div>
+      <div id="mb-options">
+        <div class="row"><label class="grow" for="mb-addr">Matchbox addr (hex)</label><input id="mb-addr" value="01" maxlength="2" size="4" autocomplete="off"></div>
+      </div>
+      <div id="cito-options" hidden>
+        <div class="row"><label class="grow" for="cito-baud">Baud rate</label><select id="cito-baud"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option selected>115200</option></select></div>
+        <div class="row"><label class="grow" for="cito-parity">Parity</label><select id="cito-parity"><option value="even">Even</option><option value="odd">Odd</option><option value="none">None</option></select></div>
+        <p class="note">Both must match the settings in the generator.</p>
+      </div>
       <div class="row split"><button id="btn-rf-connect">Connect</button><button id="btn-rf-disconnect" disabled>Disconnect</button></div>
     </section>
 
@@ -39,6 +47,7 @@
       <legend>RF control</legend>
       <button id="btn-rf-on" class="wide">RF ON</button>
       <div class="row"><label class="grow" for="power">Power [W]</label><input type="number" id="power" min="0" max="5000" step="1" value="20"><button id="btn-power">Apply</button></div>
+      <div id="match-controls">
       <div class="row"><label class="grow" for="match">Matching</label>
         <select id="match"><option>Manual</option><option>Automatic</option><option>Automatic (Computer)</option></select>
         <button id="btn-match">Apply</button></div>
@@ -53,6 +62,7 @@
         <div class="row"><label class="grow" for="auto-interval">Interval [s]</label><input type="number" id="auto-interval" min="0.05" max="5" step="0.05" value="0.4"></div>
         <button id="btn-auto-params" class="wide">Apply params</button>
         <div class="row split"><button id="btn-auto-start">Start optimizer</button><button id="btn-auto-stop">Stop optimizer</button></div>
+      </div>
       </div>
     </fieldset>
 
@@ -99,6 +109,10 @@
       <div class="row"><label class="grow" for="mag-mode">Type</label><select id="mag-mode"><option value="LAMP">LAMP (IPS120-10)</option><option value="BUMP">BUMP (Arduino)</option></select></div>
       <div class="row"><span class="grow port" id="mag-port">No port chosen</span><button id="btn-mag-port">Choose port…</button></div>
       <div class="row split"><button id="btn-mag-connect">Connect</button><button id="btn-mag-disconnect" disabled>Disconnect</button></div>
+      <div id="bump-options" hidden>
+        <button id="btn-upload" class="wide">Upload sketch to Uno R3…</button>
+        <p class="note" id="upload-note">Needed once, or if there is no communication.</p>
+      </div>
     </section>
 
     <section id="mag-status" hidden>

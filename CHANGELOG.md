@@ -32,6 +32,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
+- Web version: control of a 60 MHz Comet cito RF generator (not yet checked on the real one)
+- Web version: "Upload sketch" writes the BUMP sketch to an Arduino Uno R3
+- Web version: explains why no BUMP voltage arrives
 - Web version: LAMP status display (quench, faults, limits, activity, control, switch heater) with a quench alarm
 - Both versions: a magnet sweep faster than 20 A/min is slowed down automatically as it reaches 10 A
 - Both versions: `event` column in the CSV with the commands sent during the recording

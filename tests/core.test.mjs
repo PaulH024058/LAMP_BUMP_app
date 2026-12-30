@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DeviceManager } from "../web/js/manager.js";
-import { RFGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber, decodeLampStatus } from "../web/js/devices.js";
+import { RFGenerator, CitoGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber, decodeLampStatus } from "../web/js/devices.js";
 import { SerialLink } from "../web/js/links.js";
-import { SimRF, SimLamp, SimBump } from "../web/js/sim.js";
+import { SimRF, SimCito, SimLamp, SimBump } from "../web/js/sim.js";
+import { uploadSketch } from "../web/js/uploader.js";
+import { FIRMWARE } from "../web/js/bump-firmware.js";
+import { ByteLink } from "../web/js/links.js";
 import { sleep } from "../web/js/timers.js";
 import { toCsv, fromCsv, COLUMNS } from "../web/js/csv.js";
 
@@ -324,7 +327,7 @@ test("history: settings at the start, then each command with its time", () => wi
   m.send({ kind: "rf_off" });
   m.send({ kind: "mag_setpoint", i_set_A: 1 }); // refused: local mode
   await until(() => history.length === 4);
-  assert.match(history[0].text, /Set before start: Power set: 80 W/);
+  assert.match(history[0].text, /Set before start: RF generator: 13.56 MHz \| Power set: 80 W/);
   assert.equal(history[1].text, "RF OFF sent");
   assert.equal(history[2].text, "Manual CT/CL set: CT=400 permil, CL=300 permil");
   assert.match(history[3].text, /REFUSED/);
@@ -397,4 +400,126 @@ test("CSV files from earlier versions", () => {
   assert.ok(Number.isNaN(r.I0_A));
   assert.deepEqual(events, []);
   assert.throws(() => fromCsv("a,b\n1,2"), /Missing column/);
+});
+
+const hex = (bytes) => bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+const connectCito = async (m, link = new SimCito()) => {
+  m.send({ kind: "connect_rf", mode: "CITO", link, label: "sim" });
+  await until(() => m.rf);
+  return link;
+};
+
+test("Cito: frames match the InstrumentKit driver byte for byte", () => withManager({}, async (m) => {
+  const link = await connectCito(m);
+  m.send({ kind: "set_power", power_w: 10 });
+  m.send({ kind: "rf_on" });
+  await until(() => m.telemetry.at(-1)?.row.P_fwd_W === 10);
+  const { row, rfOk } = m.telemetry.at(-1);
+  assert.equal(row.P_refl_W, 0.3);
+  assert.ok(rfOk && Number.isNaN(row.Vdc_V) && Number.isNaN(row.CT_permil));
+  m.send({ kind: "rf_off" });
+  await until(() => m.telemetry.at(-1).row.P_fwd_W === 0);
+  const sent = new Set(link.log.map(hex));
+  for (const f of ["0a4203e9000000017e5f", "0a4203e900000000bf9f", "0a4204b6000027103019", "0a411f550001eaa1", "0a41000a0001dd67"]) assert.ok(sent.has(f), f);
+}));
+
+test("Cito: no matchbox commands, power limit, refusals explained", () => withManager({}, async (m) => {
+  const link = await connectCito(m);
+  m.send({ kind: "set_power", power_w: 601 });
+  m.send({ kind: "set_match_mode", mode: "Manual" });
+  m.send({ kind: "set_manual_ctcl", ct: 1, cl: 1 });
+  delete link.params[1206];
+  m.send({ kind: "set_power", power_w: 5 });
+  await until(() => m.messages.some((t) => t.includes("unknown parameter")));
+  assert.ok(m.messages.some((t) => t.includes("from 0 to 600 W")));
+  assert.equal(m.messages.filter((t) => t.includes("no matchbox")).length, 2);
+}));
+
+test("Cito: a silent or garbled generator does not connect, an unconfirmed RF OFF warns", () => withManager({}, async (m) => {
+  const warnings = [];
+  m.addEventListener("warning", (e) => warnings.push(e.detail.text));
+  const silent = new SimCito();
+  silent.receive = () => {};
+  m.send({ kind: "connect_rf", mode: "CITO", link: silent, label: "sim" });
+  await until(() => m.messages.some((t) => /did not answer.*parity/.test(t)));
+  const garbled = new SimCito();
+  garbled.receive = function () { this.reply([0x0a, 0x41, 4, 0, 0, 0, 1, 9, 9]); };
+  m.send({ kind: "connect_rf", mode: "CITO", link: garbled, label: "sim" });
+  await until(() => m.messages.some((t) => t.includes("not understood")));
+  assert.equal(m.rf, null);
+
+  const link = await connectCito(m);
+  const offs = [];
+  link.receive = (f) => { if (f[1] === 0x42) offs.push(f); };
+  m.send({ kind: "rf_off" });
+  await until(() => warnings.length === 1);
+  assert.equal(offs.length, 3);
+  assert.match(warnings[0], /may still be ON/);
+}));
+
+test("BUMP: says what is wrong when no voltage arrives", async () => {
+  const problemFor = async (boot, after) => {
+    const link = new SimBump();
+    link.open = async () => { link.isOpen = true; link._push(boot); };
+    const bump = new BumpMagnet(link, { bootMs: 0 });
+    await bump.open();
+    link._push(after);
+    await sleep(50);
+    assert.equal(bump.problem(), ""); // too early
+    bump.openedAt -= 5;
+    await sleep(2100);
+    await bump.close();
+    return bump.problem();
+  };
+  const [none, boot, other, good] = await Promise.all([
+    problemFor([], []),
+    problemFor([0xf9, 2, 5], []), // StandardFirmata announces itself, then is silent
+    problemFor([], [..."x\r\nhello\r\n"].map((c) => c.charCodeAt(0))),
+    problemFor([], [..."1\r\n2.5\r\n"].map((c) => c.charCodeAt(0))),
+  ]);
+  assert.match(none, /nothing arrives/);
+  assert.match(boot, /then nothing/);
+  assert.match(other, /"hello"/);
+  assert.equal(good, "");
+});
+
+/** Arduino bootloader (STK500v1) that answers only at its own speed. */
+class FakeUno extends ByteLink {
+  constructor(board, baud) { super(); Object.assign(this, { board, baud }); }
+  async open() {}
+  async close() {}
+  async setSignals() {}
+  async write(b) {
+    const { board } = this;
+    if (this.baud !== board.baud) return;
+    const at = board.at;
+    let data = [];
+    if (b[0] === 0x75) data = board.chip;
+    else if (b[0] === 0x55) board.at = (b[1] | (b[2] << 8)) * 2;
+    else if (b[0] === 0x64) board.flash.set(b.slice(4, -1), at);
+    else if (b[0] === 0x74) data = [...board.flash.slice(at, at + b[2])];
+    if (b[0] === 0x74 && board.bad) data[5] ^= 1;
+    board.log.push(b[0]);
+    this._push([0x14, ...data, 0x10]);
+  }
+}
+const uno = (o) => ({ baud: 115200, chip: [0x1e, 0x95, 0x0f], flash: new Uint8Array(32768).fill(0xff), at: 0, log: [], ...o });
+
+test("sketch upload: written and checked, also with the older bootloader speed", async () => {
+  for (const baud of [115200, 57600]) {
+    const board = uno({ baud });
+    let part = 0;
+    await uploadSketch((b) => new FakeUno(board, b), (x) => { part = x; });
+    assert.deepEqual(board.flash.slice(0, FIRMWARE.length), FIRMWARE);
+    assert.equal(part, 1);
+    assert.equal(board.log.at(-1), 0x51);
+  }
+});
+
+test("sketch upload: another chip is left untouched, a bad write is reported", async () => {
+  const mega = uno({ chip: [0x1e, 0x98, 0x01] });
+  await assert.rejects(uploadSketch((b) => new FakeUno(mega, b)), /another chip \(1e9801\)/);
+  assert.ok(!mega.log.includes(0x64));
+  await assert.rejects(uploadSketch((b) => new FakeUno(uno({ bad: true }), b)), /read back/);
+  await assert.rejects(uploadSketch((b) => new FakeUno(uno({ baud: 1 }), b)), /did not answer/);
 });
