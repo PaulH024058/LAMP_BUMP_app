@@ -279,11 +279,11 @@ Each sending pin must reach the receiving pin of the other side.
 
 | Instrument | Its connector | Its pin 2 | Its pin 3 | Cable | Wiring, computer → instrument |
 | --- | --- | --- | --- | --- | --- |
+| 13.56 MHz generator | – | Sends (TX) | Receives (RX) | **Parallel** (straight) | 2 → 2, 3 → 3 |
 | 60 MHz Comet cito | 9-pin female | Sends (TX) | Receives (RX) | **Parallel** (straight) | 2 → 2, 3 → 3, 5 → 5 |
 | MaxiGauge TPG 256 A | 9-pin male | Receives (RX) | Sends (TX) | **Inverted** (null-modem) | 2 → 3, 3 → 2, 5 → 5 |
 | MKS PR4000B-S | 9-pin male | Receives (RX) | Sends (TX) | **Inverted** (null-modem) | 2 → 3, 3 → 2, 5 → 5 |
 | B3T magnet (IPS120-10) | **25-pin** female | Receives | Sends | **Standard 9-to-25-pin serial cable**, not null-modem | 2 → 3, 3 → 2, **5 → 7** |
-| 13.56 MHz generator | – | Not checked | Not checked | Keep the cable in use: it works | – |
 
 * B3T: on a 25-pin connector, pins 2 and 3 have the opposite meaning. The standard 9-to-25-pin cable (female 9-pin,
   male 25-pin) already takes this into account. Do not add a null-modem adapter to it
@@ -293,6 +293,7 @@ Each sending pin must reach the receiving pin of the other side.
   the cable unplugged. The pin at about -5 to -12 V is the one that sends
 
 Sources: the manuals of the cito (A.7.11.2), the MaxiGauge (8.1), the PR4000B-S (RS232 connector) and the IPS120-10 (RS232 connections).
+The 13.56 MHz generator: from the cable used in the lab.
 
 ---
 
