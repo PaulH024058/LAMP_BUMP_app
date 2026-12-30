@@ -177,6 +177,8 @@ It talks to the instruments through the Web Serial API.
 * **B3T status** shows quench and faults, limits, clamped output, control state and switch heater, as
   reported by the power supply. A quench raises an alarm with the trip current. If the supply is clamped,
   as after power-up, send Hold before Go to setpoint
+* **RF ON** in the RF control panel becomes **RF OFF** once RF is on, also if it was switched on at the generator
+  (more than 5 W forward). The red **RF OFF** at the top right is always there
 * **RF generator type**: 13.56 MHz with matchbox, or 60 MHz Comet cito (RS-232, up to 600 W: RF ON/OFF,
   power, forward and reflected power). The cito protocol comes from the open-source
   [InstrumentKit](https://github.com/instrumentkit/InstrumentKit) driver for the cito Plus 1310 and **has not been

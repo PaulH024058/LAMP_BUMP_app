@@ -360,7 +360,7 @@ on("btn-mag-disconnect", () => mgr.send({ kind: "disconnect_mag" }));
 
 // ---------- instrument commands ----------
 
-on("btn-rf-on", () => mgr.send({ kind: "rf_on" }));
+on("btn-rf-on", () => mgr.send({ kind: mgr.rfOn ? "rf_off" : "rf_on" }));
 on("btn-rf-off", () => mgr.send({ kind: "rf_off" }));
 on("btn-power", () => mgr.send({ kind: "set_power", power_w: num("power", { int: true }) }));
 on("btn-match", () => mgr.send({ kind: "set_match_mode", mode: $("match").value }));
@@ -426,6 +426,14 @@ listen("gaugeConnected", ({ type, ok }) => {
   connecting[type] = false;
   if (!ok && type === $("gauge-mode").value) led("gauge", false);
   refresh();
+});
+listen("rfState", ({ on: isOn }) => {
+  const button = $("btn-rf-on");
+  button.textContent = isOn ? "RF OFF" : "RF ON";
+  button.classList.toggle("stop", isOn);
+  // The second click of a double-click on RF OFF must not switch RF on again
+  button.disabled = !isOn;
+  if (!isOn) setTimeout(() => { button.disabled = false; }, 1000);
 });
 listen("matchMode", ({ mode }) => { $("match-active").textContent = mode; });
 listen("autoPc", ({ on: running }) => {

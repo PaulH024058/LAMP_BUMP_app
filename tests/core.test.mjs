@@ -638,3 +638,38 @@ test("CSV: pressure columns only when there is a gauge, and kept when the file i
   assert.match(toCsv({ rows: [makeRow(0), r] }).split("\r\n")[1], /,nan,nan,,,$/);
   assert.equal(GAUGES.MKS.serial.dataBits, 7);
 });
+
+test("RF: the reply to a command is never taken for a reading", () => withManager({ pollS: 0 }, async (m) => {
+  await connectRf(m);
+  m.send({ kind: "set_power", power_w: 100 });
+  for (let i = 0; i < 15; i++) {
+    m.send({ kind: i % 2 ? "rf_off" : "rf_on" });
+    await sleep(37);
+  }
+  const rows = m.telemetry.slice(m.telemetry.findIndex((t) => t.rfOk)); // once connected
+  assert.ok(rows.length > 5);
+  for (const { row } of rows) {
+    assert.ok([0, 100].includes(row.P_fwd_W), `forward ${row.P_fwd_W}`);
+    assert.equal(row.CT_permil, 500);
+  }
+}));
+
+test("RF state: follows commands, power switched on elsewhere, and a disconnect", () => withManager({}, async (m) => {
+  const states = [];
+  m.addEventListener("rfState", (e) => states.push(e.detail.on));
+  const link = await connectRf(m);
+  m.send({ kind: "rf_on" }); // at 0 W: known from the command alone
+  await until(() => m.rfOn);
+  m.send({ kind: "set_power", power_w: 100 });
+  await until(() => m.telemetry.at(-1)?.row.P_fwd_W === 100);
+  m.send({ kind: "rf_off" });
+  await until(() => !m.rfOn);
+  const n = m.telemetry.length;
+  await until(() => m.telemetry.length > n + 3);
+  assert.deepEqual(states, [true, false]); // no flicker from a reading taken before RF OFF
+  link.state.on = true; // at the generator's front panel
+  await until(() => m.rfOn);
+  m.send({ kind: "disconnect_rf" });
+  await until(() => !m.rf);
+  assert.deepEqual(states, [true, false, true, false]);
+}));

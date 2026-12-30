@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
+- Web version: the RF ON button becomes RF OFF while RF is on
 - Web version: pressure from a Pfeiffer TPG 362, a Balzers MaxiGauge and an MKS PR4000B, with a gas conversion for
   Pirani gauges done in the app only, a logarithmic plot and CSV columns
 - README: serial settings of every instrument
@@ -56,6 +57,7 @@ All notable changes to this project are documented in this file.
   RF command gap (replaces the scattered hard-coded 0.2 s / 0.05 s pauses)
 
 ### Fixed
+- Web version: with a short RF command gap, the reply to a command could be shown as the next reading
 - Web version: "Upload sketch" failed on a real Uno R3 with "The Arduino stopped answering"
 - Both versions: Hold clicked just after a control change was refused by a magnet still in local mode
 - Desktop app: BUMP field values lagged further and further behind; the newest value is now used

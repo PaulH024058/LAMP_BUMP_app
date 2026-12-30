@@ -95,7 +95,10 @@ export class RFGenerator {
   /** Resolves to false if the command was cancelled before being sent. */
   async _write(addr, func, data, opts) {
     const sent = await this.lane.run(async () => {
+      this.link.flush();
       await this.link.write(RFGenerator.frame(addr, func, data));
+      // Take in the reply, if one comes: left behind, it would pass for the next reading
+      await this.link.readBytes(5, RFGenerator.REPLY_TIMEOUT_MS);
       return true;
     }, opts);
     return sent === true;

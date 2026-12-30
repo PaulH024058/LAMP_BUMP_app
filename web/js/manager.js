@@ -7,6 +7,7 @@ import { RFGenerator, CitoGenerator, B3TMagnet, BumpMagnet, decodeB3TStatus } fr
 
 import { makeGauge, correctForGas, GASES, GAUGES, GAS_LIMIT_MBAR } from "./gauges.js";
 
+const RF_ON_W = 5; // more forward power than this means that RF is on
 const COMM_GRACE_S = 2;
 const AUTO_MIN_STEP = 1;
 
@@ -22,6 +23,8 @@ export class DeviceManager extends EventTarget {
     this.running = false;
 
     this.rf = null;
+    this.rfOn = false;
+    this.rfOffAt = 0;
     this.b3t = null;
     this.bump = null;
     this.rfLastOk = this.magLastOk = -Infinity;
@@ -66,6 +69,13 @@ export class DeviceManager extends EventTarget {
     });
   }
 
+  _setRf(on) {
+    if (!on) this.rfOffAt = Date.now() / 1000;
+    if (this.rfOn === on) return;
+    this.rfOn = on;
+    this._emit("rfState", { on });
+  }
+
   _forget(device) {
     for (const k of this.settings.keys()) if (k.startsWith(device)) this.settings.delete(k);
   }
@@ -90,6 +100,7 @@ export class DeviceManager extends EventTarget {
             this._emit("warning", { which: "rf", text: "RF OFF was not confirmed. RF may still be ON: switch it off on the generator." });
             return;
           }
+          this._setRf(false);
           this._event("RF OFF sent", "info", "rf.on");
         });
         return;
@@ -189,7 +200,10 @@ export class DeviceManager extends EventTarget {
       case "disconnect_mag": return this._disconnectMag();
 
       case "rf_on":
-        if (await this._needRf().rfOn(opts)) this._event("RF ON sent", "info", "rf.on");
+        if (await this._needRf().rfOn(opts)) {
+          this._setRf(true);
+          this._event("RF ON sent", "info", "rf.on");
+        }
         return;
       case "set_power":
         await this._needRf().setPowerW(cmd.power_w);
@@ -277,6 +291,7 @@ export class DeviceManager extends EventTarget {
   async _disconnectRf(quiet = false) {
     const rf = this.rf;
     this.rf = null;
+    this._setRf(false);
     this.rfLastOk = -Infinity;
     this._setAuto(false);
     if (rf) await rf.close();
@@ -606,6 +621,8 @@ export class DeviceManager extends EventTarget {
       } catch { /* shown by the communication light */ }
       if (this.rf === rf && anyNumber(t.Vdc_V, t.RFpeak_V, t.CL_permil, t.CT_permil, t.P_fwd_W, t.P_refl_W)) {
         this.rfLastOk = mono();
+        // Also when it was switched on elsewhere. A reading from before RF OFF does not count.
+        if (t.P_fwd_W > RF_ON_W && tEpoch > this.rfOffAt) this._setRf(true);
       }
     }
     if (b3t) {
