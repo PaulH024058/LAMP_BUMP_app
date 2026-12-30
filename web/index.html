@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob:">
+<title>Plasma Control UB</title>
+<meta name="description" content="Control and acquisition for an RF plasma generator and magnet, in the browser.">
+<link rel="icon" href="favicon.ico">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="js/app.js"></script>
+</head>
+<body>
+<header>
+  <img src="img/icon_256.png" alt="" width="32" height="32">
+  <h1>Plasma Control UB</h1>
+  <span id="badge" class="badge">Stopped</span>
+  <span class="spacer"></span>
+  <label class="check"><input type="checkbox" id="sim"> Simulation</label>
+  <button id="btn-hold" class="stop" disabled>Hold magnet (A0)</button>
+  <button id="btn-rf-off" class="stop" disabled>RF OFF</button>
+</header>
+
+<div id="sim-banner" class="banner sim" hidden>Simulation: no instrument is connected and all values are invented. <button id="btn-quench" hidden>Simulate a quench</button></div>
+<div id="alert" class="banner alert" role="alert" hidden><span id="alert-text"></span><button id="alert-close">Dismiss</button></div>
+<div id="recover" class="banner" hidden><span id="recover-text"></span><button id="btn-recover">Restore</button><button id="btn-forget">Discard</button></div>
+
+<main>
+  <div class="panel">
+    <section>
+      <h2>RF generator <span id="led-rf" class="led">No comm</span></h2>
+      <div class="row"><label class="grow" for="rf-mode">Type</label><select id="rf-mode"><option value="RF">13.56 MHz</option><option value="CITO">60 MHz Comet cito</option></select></div>
+      <div class="row"><span class="grow port" id="rf-port">No port chosen</span><button id="btn-rf-port">Choose port…</button></div>
+      <div id="mb-options">
+        <div class="row"><label class="grow" for="mb-addr">Matchbox addr (hex)</label><input id="mb-addr" value="01" maxlength="2" size="4" autocomplete="off"></div>
+      </div>
+      <div id="cito-options" hidden>
+        <div class="row"><label class="grow" for="cito-baud">Baud rate</label><select id="cito-baud"><option>9600</option><option>19200</option><option>38400</option><option>57600</option><option selected>115200</option></select></div>
+        <div class="row"><label class="grow" for="cito-parity">Parity</label><select id="cito-parity"><option value="even">Even</option><option value="odd">Odd</option><option value="none">None</option></select></div>
+        <p class="note">Both must match the settings in the generator.</p>
+      </div>
+      <div class="row split"><button id="btn-rf-connect">Connect</button><button id="btn-rf-disconnect" disabled>Disconnect</button></div>
+    </section>
+
+    <fieldset id="rf-controls" disabled>
+      <legend>RF control</legend>
+      <button id="btn-rf-on" class="wide">RF ON</button>
+      <div class="row"><label class="grow" for="power">Power [W]</label><input type="number" id="power" min="0" max="5000" step="1" value="20"><button id="btn-power">Apply</button></div>
+      <div id="match-controls">
+      <div class="row"><label class="grow" for="match">Matching</label>
+        <select id="match"><option>Manual</option><option>Automatic</option><option>Automatic (Computer)</option></select>
+        <button id="btn-match">Apply</button></div>
+      <p class="note">Active: <span id="match-active">Not set in this session</span></p>
+      <div id="manual-controls">
+        <div class="row"><label class="grow" for="ct">CT [‰]</label><input type="number" id="ct" min="0" max="1000" step="1" value="500"></div>
+        <div class="row"><label class="grow" for="cl">CL [‰]</label><input type="number" id="cl" min="0" max="1000" step="1" value="500"></div>
+        <button id="btn-ctcl" class="wide">Apply CT/CL</button>
+      </div>
+      <div id="auto-controls" hidden>
+        <div class="row"><label class="grow" for="auto-step">Step [‰]</label><input type="number" id="auto-step" min="1" max="200" step="1" value="20"></div>
+        <div class="row"><label class="grow" for="auto-interval">Interval [s]</label><input type="number" id="auto-interval" min="0.05" max="5" step="0.05" value="0.4"></div>
+        <button id="btn-auto-params" class="wide">Apply params</button>
+        <div class="row split"><button id="btn-auto-start">Start optimizer</button><button id="btn-auto-stop">Stop optimizer</button></div>
+      </div>
+      </div>
+    </fieldset>
+
+    <section>
+      <h2>Pressure <span id="led-gauge" class="led">No comm</span></h2>
+      <div class="row"><label class="grow" for="gauge-mode">Controller</label><select id="gauge-mode"><option value="TPG">Pfeiffer TPG 362</option><option value="MAXI">Balzers MaxiGauge</option><option value="MKS">MKS PR4000B(-S)</option></select></div>
+      <div class="row"><span class="grow port" id="gauge-port">No port chosen</span><button id="btn-gauge-port">Choose port…</button></div>
+      <div class="row"><label class="grow" for="gauge-baud">Baud rate</label><select id="gauge-baud"><option>1200</option><option>2400</option><option>4800</option><option selected>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></div>
+      <div class="row" id="gauge-parity-row"><label class="grow" for="gauge-parity">Parity</label><select id="gauge-parity"><option value="odd">Odd</option><option value="even">Even</option><option value="none">None</option></select></div>
+      <p class="note" id="gauge-note"></p>
+      <div class="row split"><button id="btn-gauge-connect">Connect</button><button id="btn-gauge-disconnect" disabled>Disconnect</button></div>
+      <div id="pressures"></div>
+    </section>
+
+    <details>
+      <summary>Communication timing</summary>
+      <div class="row" title="Minimum time between two telemetry cycles."><label class="grow" for="poll">Poll period [s]</label><input type="number" id="poll" min="0.05" max="10" step="0.05"></div>
+      <div class="row" title="Minimum time between two commands sent to the RF generator or matchbox."><label class="grow" for="rf-gap">RF command gap [s]</label><input type="number" id="rf-gap" min="0" max="2" step="0.05"></div>
+      <div class="row" title="Minimum time between two commands sent to the B3T magnet. BUMP is not affected."><label class="grow" for="mag-gap">Magnet command gap [s]</label><input type="number" id="mag-gap" min="0" max="2" step="0.05"></div>
+      <button id="btn-timing" class="wide">Apply timing</button>
+      <p class="note">Measured cycle: <span id="cycle">—</span> s</p>
+    </details>
+  </div>
+
+  <div class="center">
+    <dl id="readouts"></dl>
+    <div class="toolbar">
+      <button id="btn-start" class="primary">Start recording</button>
+      <button id="btn-stop" disabled>Stop recording</button>
+      <button id="btn-save">Save CSV…</button>
+      <button id="btn-load">Load CSV…</button>
+      <button id="btn-compare">Compare CSV…</button>
+      <button id="btn-uncompare" hidden>End comparison</button>
+      <span class="spacer"></span>
+      <details id="curves" class="menu"><summary>Curves</summary><div id="curve-list"></div></details>
+      <button id="btn-reset">Reset view</button>
+      <button id="btn-png">Save plot</button>
+      <input type="file" id="file" accept=".csv,text/csv" hidden>
+      <input type="file" id="compare-files" accept=".csv,text/csv" multiple hidden>
+    </div>
+    <div class="meta">
+      <label for="sample">Sample</label><input id="sample" maxlength="100" autocomplete="off">
+      <label for="notes">Notes</label><textarea id="notes" rows="1" maxlength="2000"></textarea>
+    </div>
+    <div class="plot">
+      <canvas id="plot" role="img" aria-label="Recorded values against time"></canvas>
+      <div id="tooltip" hidden></div>
+      <p id="empty">Start a recording to plot, or load a CSV file.<br>Drag on the plot to zoom in time, double-click to reset.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <section>
+      <h2>Magnet <span id="led-mag" class="led">No comm</span></h2>
+      <div class="row"><label class="grow" for="mag-mode">Type</label><select id="mag-mode"><option value="B3T">B3T (IPS120-10)</option><option value="BUMP">BUMP (Arduino)</option></select></div>
+      <div class="row"><span class="grow port" id="mag-port">No port chosen</span><button id="btn-mag-port">Choose port…</button></div>
+      <div class="row split"><button id="btn-mag-connect">Connect</button><button id="btn-mag-disconnect" disabled>Disconnect</button></div>
+      <div id="bump-options" hidden>
+        <button id="btn-upload" class="wide">Upload sketch to Uno R3…</button>
+        <p class="note" id="upload-note">Needed once, or if there is no communication.</p>
+      </div>
+    </section>
+
+    <section id="mag-status" hidden>
+      <h2>B3T status <span id="st-system" class="state">—</span></h2>
+      <dl class="status">
+        <dt>Activity</dt><dd id="st-activity">—</dd>
+        <dt>Sweep</dt><dd id="st-sweep">—</dd>
+        <dt>Control</dt><dd id="st-control">—</dd>
+        <dt>Limits</dt><dd id="st-limits">—</dd>
+        <dt>Switch heater</dt><dd id="st-heater">—</dd>
+      </dl>
+      <p class="note" id="st-hint" hidden></p>
+    </section>
+
+    <fieldset id="b3t-controls" disabled>
+      <legend>B3T remote control</legend>
+      <div class="row"><label class="grow" for="control">Control</label><select id="control">
+        <option value="0">C0 Local &amp; Locked</option><option value="1">C1 Remote &amp; Locked</option>
+        <option value="2">C2 Local &amp; Unlocked</option><option value="3">C3 Remote &amp; Unlocked</option></select><button id="btn-control">Apply</button></div>
+      <div class="row"><label class="grow" for="polarity">Polarity</label><select id="polarity">
+        <option value="0">P0 No action</option><option value="1">P1 Positive current</option>
+        <option value="2">P2 Negative current</option><option value="4">P4 Swap polarity</option></select><button id="btn-polarity">Apply</button></div>
+      <div class="row"><label class="grow" for="setpoint">Setpoint</label><input type="number" id="setpoint" min="-200" max="200" step="0.001" value="0"><select id="setpoint-unit" aria-label="Setpoint unit"><option>A</option><option>T</option></select><button id="btn-setpoint">Apply</button></div>
+      <p class="note" id="setpoint-equiv"></p>
+      <div class="row"><label class="grow" for="sweep">Sweep [A/min]</label><input type="number" id="sweep" min="0" max="1000" step="1" value="5"><button id="btn-sweep">Apply</button></div>
+      <p class="note">Limited to 25 A/min. Above 10 A, limited to 20 A/min, and a faster sweep is slowed down automatically.</p>
+      <button id="btn-goto-set" class="wide">Go to setpoint (A1)</button>
+      <button id="btn-goto-zero" class="wide">Go to zero (A2)</button>
+    </fieldset>
+
+    <section>
+      <h2>Messages</h2>
+      <ol id="log" aria-live="polite"></ol>
+    </section>
+  </div>
+</main>
+
+<dialog id="dialog">
+  <p id="dialog-text"></p>
+  <form method="dialog"><button id="dialog-ok" value="ok">OK</button><button id="dialog-cancel" value="cancel">Cancel</button></form>
+</dialog>
+
+<footer>© 2026 Paul Hiret, CC BY-NC 4.0. This software does not replace hardware interlocks or cryogenic safety systems.</footer>
+</body>
+</html>

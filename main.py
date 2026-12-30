@@ -2,7 +2,7 @@
 # Licensed under CC BY-NC 4.0
 
 # main.py
-# Standalone GUI for RF generator + Magnet (LAMP IPS120-10 or BUMP Arduino).
+# Standalone GUI for RF generator + Magnet (B3T IPS120-10 or BUMP Arduino).
 #
 # Install:
 #   pip install pyside6 matplotlib pyserial pandas mplcursors pyfirmata
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 import serial
 import serial.tools.list_ports
 import threading
+from collections import deque
 
 
 from PySide6.QtWidgets import QSplashScreen
@@ -99,9 +100,12 @@ class Row:
     P_refl_W: float
 
     # Magnet
-    I0_A: float     # R0 demand/output current (LAMP). For BUMP: NaN.
-    I2_A: float     # R2 measured current (LAMP). For BUMP: NaN.
-    B_T: float      # For LAMP: from R0; for BUMP: directly from calibration.
+    I0_A: float     # R0 demand/output current (B3T). For BUMP: NaN.
+    I2_A: float     # R2 measured current (B3T). For BUMP: NaN.
+    B_T: float      # For B3T: from R0; for BUMP: directly from calibration.
+
+    # Commands sent since the previous row: "12.34 s: RF ON sent; 12.80 s: ..."
+    event: str = ""
 
 
 # --------------------------
@@ -126,7 +130,7 @@ class Led(QLabel):
 # Magnet controllers
 # --------------------------
 
-class LampMagnetController:
+class B3TMagnetController:
     """
     Oxford IPS120-10 style commands:
       Control: C0/C1/C2/C3
@@ -138,6 +142,10 @@ class LampMagnetController:
       Version: V
     """
     B_PER_AMP_T = 0.032458  # B[T] = I[A] * 0.032458 (you requested using R0)
+
+    MAX_SWEEP = 25.0        # A/min
+    MAX_SWEEP_HIGH = 20.0   # A/min above HIGH_CURRENT_A
+    HIGH_CURRENT_A = 10.0
 
     def __init__(self, port: str, baud: int = 9600, timeout: float = 0.10, cmd_gap_s: float = 0.0):
         self.port = port
@@ -201,11 +209,19 @@ class LampMagnetController:
         self._writeline(f"I{i_set:.3f}")
         _ = self._readline()
 
-    def set_sweeprate_A_per_min(self, s: float):
+    def set_sweeprate_A_per_min(self, s: float) -> str:
         # Many setups use integer; accept float but send as integer A/min to be safe
         s_int = int(round(s))
         self._writeline(f"S{s_int}")
-        _ = self._readline()
+        return self._readline()
+
+    def read_sweeprate_A_per_min(self) -> float:
+        """Rate set in the power supply, also when set on its front panel."""
+        self._writeline("R6")
+        try:
+            return float(self._readline()[1:])
+        except ValueError:
+            return math.nan
 
     def set_polarity(self, p: int):
         self._writeline(f"P{p}")
@@ -246,9 +262,15 @@ class BumpMagnetController:
       Icoil = (V_A0 - 2.462) / 0.06365
       B     = Icoil*0.0189 + 0.0037
     """
+    MAX_AGE_S = 1.0  # older values are not reported
+
     def __init__(self, port: str):
         self.port = port
         self.ser: Optional[serial.Serial] = None
+        self._rx = b""
+        self._synced = False      # False until the first line end: that line may be cut
+        self._latest_v = math.nan
+        self._latest_t = 0.0
 
         self.v_offset = 2.462
         self.v_to_i = 0.06365
@@ -273,21 +295,41 @@ class BumpMagnetController:
             self.ser = None
             time.sleep(0.2)
 
+    def _take(self, data: bytes):
+        """Adds received bytes and keeps the newest valid voltage."""
+        self._rx += data
+        *lines, self._rx = self._rx.split(b"\n")
+        if lines and not self._synced:
+            self._synced = True
+            lines = lines[1:]
+        for line in lines:
+            try:
+                v = float(line.decode("ascii", errors="ignore").strip())
+            except ValueError:
+                continue
+            if 0.0 <= v <= 5.1:
+                self._latest_v = v
+                self._latest_t = time.time()
+
     def read_B_T(self) -> float:
+        """
+        Field from the newest line. The Arduino sends faster than we poll, so reading
+        one line per call would fall further and further behind.
+        """
         if not self.ser:
             return math.nan
         try:
-            line = self.ser.readline().decode("ascii", errors="ignore").strip()
-            if not line:
-                return math.nan
-            v = float(line)
+            self._take(self.ser.read_all() or b"")
+            deadline = time.time() + self.MAX_AGE_S
+            while time.time() - self._latest_t > self.MAX_AGE_S:
+                if time.time() > deadline:
+                    return math.nan
+                self._take(self.ser.readline())
 
-            icoil = (v - self.v_offset) / self.v_to_i
-            b = icoil * self.i_to_b + self.b_offset
-            return b
+            icoil = (self._latest_v - self.v_offset) / self.v_to_i
+            return icoil * self.i_to_b + self.b_offset
         except Exception:
             return math.nan
-
 
 
 # --------------------------
@@ -426,13 +468,13 @@ class DeviceManagerWorker(QThread):
         super().__init__()
         self.poll_period_s = poll_period_s
         self.rf_gap_s = rf_gap_s     # minimum time between commands to the RF generator/matchbox
-        self.mag_gap_s = mag_gap_s   # minimum time between commands to the LAMP magnet
+        self.mag_gap_s = mag_gap_s   # minimum time between commands to the B3T magnet
         self._running = True
 
         self.rf: Optional[RFGenerator1356] = None
 
         self.mag_mode = "None"
-        self.mag_lamp: Optional[LampMagnetController] = None
+        self.mag_b3t: Optional[B3TMagnetController] = None
         self.mag_bump: Optional[BumpMagnetController] = None
 
         self._rf_port_connected = ""
@@ -445,7 +487,10 @@ class DeviceManagerWorker(QThread):
         self._mag_last_ok = None
         self._comm_grace_s = 2.0
 
-        self._pending_cmd: Optional[Dict[str, Any]] = None
+        # Filled by the GUI thread, emptied by this one
+        self._cmds: deque = deque()
+        self._cmds_lock = threading.Lock()
+        self._cmd_event = threading.Event()
 
         # RF matching mode
         self._match_mode = "Manual"
@@ -459,15 +504,56 @@ class DeviceManagerWorker(QThread):
         self._auto_ct = 500
         self._auto_cl = 500
 
-        # Magnet sweep-rate safety (LAMP)
+        # Magnet sweep-rate safety (B3T)
         self._last_R2_A = math.nan  # used for sweep-rate clamp threshold
+        self._last_sweep = math.nan  # last rate sent
+        self._slowdown_failed = False
+        self._cycle_s = 0.0
+
+        # History of the recording
+        self._events: List[str] = []           # waiting for the next row
+        self._settings: Dict[str, str] = {}    # last command of each kind
 
     def stop(self):
         self._running = False
+        self._cmd_event.set()  # do not sit out a long wait
 
     @Slot(object)
     def queue_command(self, cmd: Dict[str, Any]):
-        self._pending_cmd = cmd
+        """
+        Commands run in order. RF OFF and Hold go first, and drop the waiting
+        commands they contradict.
+        """
+        with self._cmds_lock:
+            if self._is_urgent(cmd):
+                drop = "rf_on" if cmd["kind"] == "rf_off" else "mag_activity"
+                cmds = [c for c in self._cmds if c["kind"] != drop]
+                if cmd["kind"] == "mag_activity":
+                    # A magnet still in local mode refuses this Hold, so it is also sent
+                    # once more after a waiting control command (such as C3)
+                    control = [i for i, c in enumerate(cmds) if c["kind"] == "mag_control_state"]
+                    if control:
+                        cmds.insert(control[-1] + 1, dict(cmd))
+                self._cmds = deque([cmd] + cmds)
+            else:
+                self._cmds.append(cmd)
+            self._cmd_event.set()
+
+    @staticmethod
+    def _is_urgent(cmd: Dict[str, Any]) -> bool:
+        return cmd["kind"] == "rf_off" or (cmd["kind"] == "mag_activity" and int(cmd["a"]) == 0)
+
+    def _next_cmd(self, urgent_only: bool = False) -> Optional[Dict[str, Any]]:
+        with self._cmds_lock:
+            if self._cmds and (not urgent_only or self._is_urgent(self._cmds[0])):
+                return self._cmds.popleft()
+            if not self._cmds:
+                self._cmd_event.clear()
+            return None
+
+    def _apply_cmds(self, urgent_only: bool = False):
+        while (cmd := self._next_cmd(urgent_only)) is not None:
+            self._apply_cmd(cmd)
 
     def _emit_comm_health(self):
         now = time.time()
@@ -476,13 +562,35 @@ class DeviceManagerWorker(QThread):
         self.rf_comm_ok.emit(rf_ok)
         self.mag_comm_ok.emit(mag_ok)
 
+    def _event(self, text: str, key: Optional[str] = None):
+        """
+        A status that belongs in the history of a recording. With a key ("rf.power"),
+        it is also remembered as the setting in force.
+        """
+        self.status.emit(text)
+        if key:
+            self._settings[key] = text
+        if self._recording:
+            self._history(text)
+
+    def _history(self, text: str):
+        # ";" separates events; plain ASCII opens cleanly in Excel
+        text = text.replace(" ‰", " permil").replace(";", ",")
+        self._events.append(f"{time.time() - self._t0_record:.2f} s: {text}")
+
+    def _forget(self, device: str):
+        self._settings = {k: v for k, v in self._settings.items() if not k.startswith(device)}
+
     def _set_recording(self, on: bool):
         if self._recording == on:
             return
         self._recording = on
         if on:
             self._t0_record = time.time()
+            self._events = []
             self.status.emit("Recording started")
+            if self._settings:
+                self._history("Set before start: " + " | ".join(self._settings.values()))
         else:
             self.status.emit("Recording stopped")
         self.recording_state.emit(on)
@@ -499,7 +607,8 @@ class DeviceManagerWorker(QThread):
         self._rf_port_connected = ""
         self.rf_comm_ok.emit(False)
         self.rf_connected.emit(False, "")
-        self.status.emit("RF disconnected")
+        self._forget("rf.")
+        self._event("RF disconnected")
 
         self.auto_pc_enabled = False
         self.auto_pc_state.emit(False)
@@ -510,7 +619,7 @@ class DeviceManagerWorker(QThread):
         self.rf.open()
         self._rf_port_connected = port
         self.rf_connected.emit(True, port)
-        self.status.emit(f"RF connected on {port} (MB addr 0x{addr_mb:02X})")
+        self._event(f"RF connected on {port} (MB addr 0x{addr_mb:02X})")
 
         v = self.rf.read_vdc_V()
         if not is_nan(v):
@@ -520,8 +629,8 @@ class DeviceManagerWorker(QThread):
     # ---------- Magnet connect/disconnect ----------
     def _disconnect_mag(self):
         try:
-            if self.mag_lamp:
-                self.mag_lamp.close()
+            if self.mag_b3t:
+                self.mag_b3t.close()
         except Exception:
             pass
         try:
@@ -530,14 +639,17 @@ class DeviceManagerWorker(QThread):
         except Exception:
             pass
 
-        self.mag_lamp = None
+        self.mag_b3t = None
         self.mag_bump = None
         self.mag_mode = "None"
         self._mag_last_ok = None
         self._mag_port_connected = ""
         self.mag_comm_ok.emit(False)
         self.mag_connected.emit(False, "")
-        self.status.emit("Magnet disconnected")
+        self._last_sweep = math.nan
+        self._slowdown_failed = False
+        self._forget("mag.")
+        self._event("Magnet disconnected")
 
     def _connect_mag(self, mode: str, port: Optional[str]):
         self._disconnect_mag()
@@ -549,16 +661,16 @@ class DeviceManagerWorker(QThread):
         if not port:
             raise ValueError("Magnet port not set")
 
-        if mode == "LAMP":
-            self.mag_lamp = LampMagnetController(port, cmd_gap_s=self.mag_gap_s)
-            self.mag_lamp.open()
+        if mode == "B3T":
+            self.mag_b3t = B3TMagnetController(port, cmd_gap_s=self.mag_gap_s)
+            self.mag_b3t.open()
             # Default state is Local & Locked on many setups; do not force any state here.
             # We only verify comm.
-            _ = self.mag_lamp.version()
+            _ = self.mag_b3t.version()
 
             # test readbacks
-            r0 = self.mag_lamp.read_R0_A()
-            r2 = self.mag_lamp.read_R2_A()
+            r0 = self.mag_b3t.read_R0_A()
+            r2 = self.mag_b3t.read_R2_A()
             if not is_nan(r2):
                 self._last_R2_A = r2
             if (not is_nan(r0)) or (not is_nan(r2)):
@@ -576,7 +688,7 @@ class DeviceManagerWorker(QThread):
 
         self._mag_port_connected = port
         self.mag_connected.emit(True, port)
-        self.status.emit(f"Magnet {mode} connected on {port}")
+        self._event(f"Magnet {mode} connected on {port}")
         self._emit_comm_health()
 
     # ---------- RF match mode ----------
@@ -591,12 +703,12 @@ class DeviceManagerWorker(QThread):
             self.rf.set_mb_mode(2)
             self.auto_pc_enabled = False
             self.auto_pc_state.emit(False)
-            self.status.emit("Match mode set: Automatic (matchbox controls CL/CT)")
+            self._event("Match mode set: Automatic (matchbox controls CL/CT)", "rf.match")
         elif mode == "Manual":
             self.rf.set_mb_mode(1)
             self.auto_pc_enabled = False
             self.auto_pc_state.emit(False)
-            self.status.emit("Match mode set: Manual (computer/user controls CL/CT)")
+            self._event("Match mode set: Manual (computer/user controls CL/CT)", "rf.match")
         elif mode == "Automatic (Computer)":
             self.rf.set_mb_mode(1)
             self.auto_pc_enabled = True
@@ -609,7 +721,7 @@ class DeviceManagerWorker(QThread):
             if not is_nan(cl):
                 self._auto_cl = int(cl)
             self.auto_step = max(self.auto_min_step, int(self.auto_step))
-            self.status.emit("Match mode set: Automatic (Computer) — optimizer running")
+            self._event("Match mode set: Automatic (Computer), optimizer running", "rf.match")
 
     def _autotune_step(self):
         if not (self.auto_pc_enabled and self.rf):
@@ -620,8 +732,8 @@ class DeviceManagerWorker(QThread):
         self._auto_last = now
 
         pr0 = self.rf.read_reflected_power_W()
-        if is_nan(pr0):
-            return
+        if is_nan(pr0) or pr0 <= 0:
+            return  # no reading, already matched, or RF off
 
         ct = self.rf.read_ct_permil()
         cl = self.rf.read_cl_permil()
@@ -635,46 +747,69 @@ class DeviceManagerWorker(QThread):
         best_cl = self._auto_cl
         step = int(self.auto_step)
 
-        def try_set(ct_try, cl_try):
-            ct_try = max(0, min(int(ct_try), 1000))
-            cl_try = max(0, min(int(cl_try), 1000))
-            self.rf.set_ct_cl(ct_try, cl_try)
-            time.sleep(0.10)  # let the matchbox settle before measuring
-            pr = self.rf.read_reflected_power_W()
-            return pr, ct_try, cl_try
+        at_ct, at_cl = best_ct, best_cl
 
-        for dct in (+step, -step):
-            pr, ctt, cll = try_set(self._auto_ct + dct, self._auto_cl)
-            if (not is_nan(pr)) and pr < best_pr:
-                best_pr, best_ct, best_cl = pr, ctt, cll
+        # One axis at a time: CT, then CL from the best CT
+        for axis in ("CT", "CL"):
+            base_ct, base_cl = best_ct, best_cl
+            for d in (+step, -step):
+                if self._cmd_event.is_set():
+                    break  # a command is waiting
+                at_ct = max(0, min(base_ct + (d if axis == "CT" else 0), 1000))
+                at_cl = max(0, min(base_cl + (d if axis == "CL" else 0), 1000))
+                self.rf.set_ct_cl(at_ct, at_cl)
+                time.sleep(0.10)  # let the matchbox settle before measuring
+                pr = self.rf.read_reflected_power_W()
+                if (not is_nan(pr)) and pr < best_pr:
+                    best_pr, best_ct, best_cl = pr, at_ct, at_cl
 
-        if best_ct != self._auto_ct or best_cl != self._auto_cl:
+        # RF OFF or Hold must not wait for the move below
+        interrupted = self._cmd_event.is_set()
+        self._apply_cmds(urgent_only=True)
+
+        # Always finish on the best point, not on the last one tried
+        if (at_ct, at_cl) != (best_ct, best_cl):
             self.rf.set_ct_cl(best_ct, best_cl)
-            self._auto_ct, self._auto_cl = best_ct, best_cl
+        self._auto_ct, self._auto_cl = best_ct, best_cl
 
-        for dcl in (+step, -step):
-            pr, ctt, cll = try_set(self._auto_ct, self._auto_cl + dcl)
-            if (not is_nan(pr)) and pr < best_pr:
-                best_pr, best_ct, best_cl = pr, ctt, cll
-
-        if best_ct != self._auto_ct or best_cl != self._auto_cl:
-            self.rf.set_ct_cl(best_ct, best_cl)
-            self._auto_ct, self._auto_cl = best_ct, best_cl
-
+        if interrupted:
+            return
         if best_pr >= pr0:
             self.auto_step = max(self.auto_min_step, step // 2)
 
     # ---------- Magnet command helpers ----------
-    def _lamp(self) -> LampMagnetController:
-        if not self.mag_lamp:
-            raise RuntimeError("LAMP magnet not connected")
-        return self.mag_lamp
+    def _b3t(self) -> B3TMagnetController:
+        if not self.mag_b3t:
+            raise RuntimeError("B3T magnet not connected")
+        return self.mag_b3t
 
-    def _apply_cmd(self):
-        if not self._pending_cmd:
+    def _limit_sweep(self, b3t: B3TMagnetController, r2: float):
+        """
+        Slows a running sweep down when it goes above 10 A, or would before the next
+        check. It never speeds the sweep up again.
+        """
+        if not (abs(r2) + b3t.MAX_SWEEP / 60.0 * self._cycle_s > b3t.HIGH_CURRENT_A):
+            self._slowdown_failed = False
             return
-        cmd = self._pending_cmd
-        self._pending_cmd = None
+        rate = b3t.read_sweeprate_A_per_min()
+        if is_nan(rate):
+            rate = self._last_sweep
+        if rate <= b3t.MAX_SWEEP_HIGH:
+            self._slowdown_failed = False
+            return
+        if self._slowdown_failed:
+            return  # already reported
+        reply = "" if is_nan(rate) else b3t.set_sweeprate_A_per_min(b3t.MAX_SWEEP_HIGH)
+        if reply and not reply.startswith("?"):
+            self._last_sweep = b3t.MAX_SWEEP_HIGH
+            self._event(f"Sweep rate {b3t.MAX_SWEEP_HIGH:.0f} A/min (slowed automatically near "
+                        f"{b3t.HIGH_CURRENT_A:.0f} A, was {rate:.0f})", "mag.sweep")
+        else:
+            self._slowdown_failed = True
+            self._event(f"WARNING: could not limit the sweep to {b3t.MAX_SWEEP_HIGH:.0f} A/min near "
+                        f"{b3t.HIGH_CURRENT_A:.0f} A ({reply or 'no answer'}). Check the power supply.")
+
+    def _apply_cmd(self, cmd: Dict[str, Any]):
         kind = cmd.get("kind")
 
         try:
@@ -701,15 +836,18 @@ class DeviceManagerWorker(QThread):
             # RF controls
             elif kind == "rf_on" and self.rf:
                 self.rf.rf_on()
-                self.status.emit("RF ON sent")
+                self._event("RF ON sent", "rf.on")
 
-            elif kind == "rf_off" and self.rf:
-                self.rf.rf_off()
-                self.status.emit("RF OFF sent")
+            elif kind == "rf_off":
+                if self.rf:
+                    self.rf.rf_off()
+                    self._event("RF OFF sent", "rf.on")
+                else:
+                    self.status.emit("RF OFF not sent: RF generator not connected")
 
             elif kind == "set_power" and self.rf:
                 self.rf.set_power_w(int(cmd["power_w"]))
-                self.status.emit(f"Power set: {int(cmd['power_w'])} W")
+                self._event(f"Power set: {int(cmd['power_w'])} W", "rf.power")
 
             elif kind == "set_match_mode":
                 self._set_match_mode(str(cmd["mode"]))
@@ -719,7 +857,7 @@ class DeviceManagerWorker(QThread):
                     self.status.emit("CL/CT write ignored (not in Manual mode)")
                 else:
                     self.rf.set_ct_cl(int(cmd["ct"]), int(cmd["cl"]))
-                    self.status.emit(f"Manual CT/CL set: CT={int(cmd['ct'])} ‰, CL={int(cmd['cl'])} ‰")
+                    self._event(f"Manual CT/CL set: CT={int(cmd['ct'])} ‰, CL={int(cmd['cl'])} ‰", "rf.ctcl")
 
             elif kind == "auto_pc_start":
                 if self._match_mode != "Automatic (Computer)":
@@ -727,17 +865,17 @@ class DeviceManagerWorker(QThread):
                 else:
                     self.auto_pc_enabled = True
                     self.auto_pc_state.emit(True)
-                    self.status.emit("Auto(Computer) optimizer enabled")
+                    self._event("Auto(Computer) optimizer enabled")
 
             elif kind == "auto_pc_stop":
                 self.auto_pc_enabled = False
                 self.auto_pc_state.emit(False)
-                self.status.emit("Auto(Computer) optimizer stopped")
+                self._event("Auto(Computer) optimizer stopped")
 
             elif kind == "auto_pc_params":
                 self.auto_step = int(cmd.get("step", self.auto_step))
                 self.auto_interval = float(cmd.get("interval", self.auto_interval))
-                self.status.emit(f"Auto(Computer) params: step={self.auto_step} ‰, interval={self.auto_interval:.2f}s")
+                self._event(f"Auto(Computer) params: step={self.auto_step} ‰, interval={self.auto_interval:.2f}s")
 
             # Communication timing
             elif kind == "set_timing":
@@ -746,54 +884,56 @@ class DeviceManagerWorker(QThread):
                 self.mag_gap_s = max(0.0, float(cmd.get("mag_gap_s", self.mag_gap_s)))
                 if self.rf:
                     self.rf.gap.gap_s = self.rf_gap_s
-                if self.mag_lamp:
-                    self.mag_lamp.gap.gap_s = self.mag_gap_s
+                if self.mag_b3t:
+                    self.mag_b3t.gap.gap_s = self.mag_gap_s
                 self.status.emit(
                     f"Timing set: poll={self.poll_period_s:.2f}s, "
                     f"RF gap={self.rf_gap_s:.2f}s, magnet gap={self.mag_gap_s:.2f}s"
                 )
 
-            # Magnet (LAMP) controls
+            # Magnet (B3T) controls
             elif kind == "mag_control_state":
-                # only valid for LAMP
-                lamp = self._lamp()
-                lamp.set_control(int(cmd["c"]))
-                self.status.emit(f"Magnet control set: C{int(cmd['c'])}")
+                # only valid for B3T
+                b3t = self._b3t()
+                b3t.set_control(int(cmd["c"]))
+                self._event(f"Magnet control set: C{int(cmd['c'])}", "mag.control")
 
             elif kind == "mag_activity":
-                lamp = self._lamp()
+                b3t = self._b3t()
                 a = int(cmd["a"])
-                lamp.set_activity(a)
-                self.status.emit(f"Magnet activity: A{a}")
+                b3t.set_activity(a)
+                self._event(f"Magnet activity: A{a}", "mag.activity")
 
             elif kind == "mag_setpoint":
-                lamp = self._lamp()
+                b3t = self._b3t()
                 i_set = float(cmd["i_set_A"])
-                lamp.set_setpoint_A(i_set)
-                self.status.emit(f"Magnet setpoint: {i_set:.3f} A")
+                b3t.set_setpoint_A(i_set)
+                self._event(f"Magnet setpoint: {i_set:.3f} A", "mag.setpoint")
 
             elif kind == "mag_sweeprate":
-                lamp = self._lamp()
+                b3t = self._b3t()
                 user_s = float(cmd["s_Amin"])
 
                 # clamp rule (A/min): always <=25; if |R2|>10 then <=20
                 r2 = self._last_R2_A
-                max_s = 20.0 if (not is_nan(r2) and abs(r2) > 10.0) else 25.0
+                high = not is_nan(r2) and abs(r2) > b3t.HIGH_CURRENT_A
+                max_s = b3t.MAX_SWEEP_HIGH if high else b3t.MAX_SWEEP
                 s_send = max(0.0, min(user_s, max_s))
 
-                lamp.set_sweeprate_A_per_min(s_send)
+                b3t.set_sweeprate_A_per_min(s_send)
+                self._last_sweep = s_send
                 if s_send != user_s:
-                    self.status.emit(f"Sweep rate clamped to {s_send:.0f} A/min (requested {user_s:.0f})")
+                    self._event(f"Sweep rate clamped to {s_send:.0f} A/min (requested {user_s:.0f})", "mag.sweep")
                 else:
-                    self.status.emit(f"Sweep rate set: {s_send:.0f} A/min")
+                    self._event(f"Sweep rate set: {s_send:.0f} A/min", "mag.sweep")
 
             elif kind == "mag_polarity":
-                lamp = self._lamp()
+                b3t = self._b3t()
                 p = int(cmd["p"])
                 if p not in (0, 1, 2, 4):
                     raise ValueError("Polarity must be P0/P1/P2/P4")
-                lamp.set_polarity(p)
-                self.status.emit(f"Magnet polarity command: P{p}")
+                b3t.set_polarity(p)
+                self._event(f"Magnet polarity command: P{p}", "mag.polarity")
 
             # Recording
             elif kind == "start_recording":
@@ -810,18 +950,22 @@ class DeviceManagerWorker(QThread):
         last = time.time()
 
         while self._running:
-            self._apply_cmd()
+            self._apply_cmds()
 
             if self._match_mode == "Automatic (Computer)":
                 self._autotune_step()
 
+            # Wait for the next cycle, waking up for commands
+            while self._running:
+                remaining = self.poll_period_s - (time.time() - last)
+                if remaining <= 0.0:
+                    break
+                if self._cmd_event.wait(remaining):
+                    self._apply_cmds()
             t = time.time()
-            dt = t - last
-            if dt < self.poll_period_s:
-                time.sleep(max(0.0, self.poll_period_s - dt))
-                t = time.time()
             cycle_s = t - last  # actual time between telemetry samples
             last = t
+            self._cycle_s = cycle_s
 
             # ---- RF telemetry ----
             # Spacing between commands is enforced by self.rf.gap (user-set "RF command gap").
@@ -830,10 +974,15 @@ class DeviceManagerWorker(QThread):
             if self.rf:
                 try:
                     Vdc = self.rf.read_vdc_V()
+                    self._apply_cmds(urgent_only=True)
                     RFpeak = self.rf.read_rfpeak_V()
+                    self._apply_cmds(urgent_only=True)
                     CL = self.rf.read_cl_permil()
+                    self._apply_cmds(urgent_only=True)
                     CT = self.rf.read_ct_permil()
+                    self._apply_cmds(urgent_only=True)
                     Pfwd = self.rf.read_forward_power_W()
+                    self._apply_cmds(urgent_only=True)
                     Prefl = self.rf.read_reflected_power_W()
                     if any(not is_nan(v) for v in (Vdc, RFpeak, CL, CT, Pfwd, Prefl)):
                         self._rf_last_ok = time.time()
@@ -842,13 +991,14 @@ class DeviceManagerWorker(QThread):
 
             # ---- Magnet telemetry ----
             I0 = I2 = B = math.nan
-            if self.mag_lamp:
+            if self.mag_b3t:
                 try:
-                    I0 = self.mag_lamp.read_R0_A()
-                    I2 = self.mag_lamp.read_R2_A()
+                    I0 = self.mag_b3t.read_R0_A()
+                    I2 = self.mag_b3t.read_R2_A()
                     if not is_nan(I2):
                         self._last_R2_A = I2
-                    B = self.mag_lamp.B_from_R0(I0)  # per your request: use R0 for B
+                    self._limit_sweep(self.mag_b3t, I0 if is_nan(I2) else I2)
+                    B = self.mag_b3t.B_from_R0(I0)  # per your request: use R0 for B
                     if any(not is_nan(v) for v in (I0, I2, B)):
                         self._mag_last_ok = time.time()
                 except Exception:
@@ -864,7 +1014,9 @@ class DeviceManagerWorker(QThread):
             self._emit_comm_health()
 
             elapsed = (t - self._t0_record) if (self._recording and self._t0_record) else 0.0
+            events, self._events = self._events, []
             self.telemetry.emit({
+                "event": "; ".join(events),
                 "t_epoch": t,
                 "elapsed_s": elapsed,
                 "cycle_s": cycle_s,
@@ -1161,7 +1313,7 @@ class MainWindow(QMainWindow):
         self.spn_mag_gap.setDecimals(2)
         self.spn_mag_gap.setSingleStep(0.05)
         self.spn_mag_gap.setValue(mag_gap_s)
-        self.spn_mag_gap.setToolTip("Minimum time between two commands sent to the LAMP magnet (BUMP streams, not affected).")
+        self.spn_mag_gap.setToolTip("Minimum time between two commands sent to the B3T magnet (BUMP streams, not affected).")
         timing_g.addWidget(self.spn_mag_gap, 2, 1)
 
         self.btn_apply_timing = QPushButton("Apply timing")
@@ -1225,7 +1377,7 @@ class MainWindow(QMainWindow):
         right_container = QWidget()
         right_layout = QVBoxLayout(right_container)
 
-        mag_group = QGroupBox("Magnet (LAMP IPS120-10 / BUMP Arduino)")
+        mag_group = QGroupBox("Magnet (B3T IPS120-10 / BUMP Arduino)")
         mag_layout = QVBoxLayout(mag_group)
 
         mag_top = QHBoxLayout()
@@ -1241,7 +1393,7 @@ class MainWindow(QMainWindow):
         mag_mode_row = QHBoxLayout()
         mag_mode_row.addWidget(QLabel("Mode:"))
         self.cmb_mag_mode = QComboBox()
-        self.cmb_mag_mode.addItems(["None", "LAMP", "BUMP"])
+        self.cmb_mag_mode.addItems(["None", "B3T", "BUMP"])
         mag_mode_row.addWidget(self.cmb_mag_mode)
 
         mag_port_row = QHBoxLayout()
@@ -1259,11 +1411,11 @@ class MainWindow(QMainWindow):
         mag_layout.addLayout(mag_mode_row)
         mag_layout.addLayout(mag_port_row)
 
-        lamp_ctrl = QGroupBox("LAMP Remote Control")
-        lamp_g = QGridLayout(lamp_ctrl)
+        b3t_ctrl = QGroupBox("B3T Remote Control")
+        b3t_g = QGridLayout(b3t_ctrl)
 
         # Control state
-        lamp_g.addWidget(QLabel("Control state:"), 0, 0)
+        b3t_g.addWidget(QLabel("Control state:"), 0, 0)
         self.cmb_control_state = QComboBox()
         self.cmb_control_state.addItems([
             "C0 Local & Locked",
@@ -1271,12 +1423,12 @@ class MainWindow(QMainWindow):
             "C2 Local & Unlocked",
             "C3 Remote & Unlocked",
         ])
-        lamp_g.addWidget(self.cmb_control_state, 0, 1)
+        b3t_g.addWidget(self.cmb_control_state, 0, 1)
         self.btn_apply_control = QPushButton("Apply")
-        lamp_g.addWidget(self.btn_apply_control, 0, 2)
+        b3t_g.addWidget(self.btn_apply_control, 0, 2)
 
         # Polarity
-        lamp_g.addWidget(QLabel("Polarity:"), 1, 0)
+        b3t_g.addWidget(QLabel("Polarity:"), 1, 0)
         self.cmb_polarity = QComboBox()
         self.cmb_polarity.addItems([
             "P0 No action",
@@ -1284,37 +1436,37 @@ class MainWindow(QMainWindow):
             "P2 Set negative current",
             "P4 Swap polarity",
         ])
-        lamp_g.addWidget(self.cmb_polarity, 1, 1)
+        b3t_g.addWidget(self.cmb_polarity, 1, 1)
         self.btn_apply_polarity = QPushButton("Apply")
-        lamp_g.addWidget(self.btn_apply_polarity, 1, 2)
+        b3t_g.addWidget(self.btn_apply_polarity, 1, 2)
 
         # Setpoint
-        lamp_g.addWidget(QLabel("Setpoint [A]:"), 2, 0)
+        b3t_g.addWidget(QLabel("Setpoint [A]:"), 2, 0)
         self.spn_setpoint = QDoubleSpinBox()
         self.spn_setpoint.setRange(-200.0, 200.0)
         self.spn_setpoint.setDecimals(3)
         self.spn_setpoint.setValue(0.0)
-        lamp_g.addWidget(self.spn_setpoint, 2, 1)
+        b3t_g.addWidget(self.spn_setpoint, 2, 1)
         self.btn_apply_setpoint = QPushButton("Apply")
-        lamp_g.addWidget(self.btn_apply_setpoint, 2, 2)
+        b3t_g.addWidget(self.btn_apply_setpoint, 2, 2)
 
         # Sweep rate (A/min)
-        lamp_g.addWidget(QLabel("Sweep rate [A/min]:"), 3, 0)
+        b3t_g.addWidget(QLabel("Sweep rate [A/min]:"), 3, 0)
         self.spn_sweeprate = QDoubleSpinBox()
         self.spn_sweeprate.setRange(0.0, 1000.0)
         self.spn_sweeprate.setDecimals(0)
         self.spn_sweeprate.setValue(5.0)
-        lamp_g.addWidget(self.spn_sweeprate, 3, 1)
+        b3t_g.addWidget(self.spn_sweeprate, 3, 1)
         self.btn_apply_sweeprate = QPushButton("Apply")
-        lamp_g.addWidget(self.btn_apply_sweeprate, 3, 2)
+        b3t_g.addWidget(self.btn_apply_sweeprate, 3, 2)
 
         # Activity buttons
         self.btn_hold = QPushButton("Hold (A0)")
         self.btn_goto_set = QPushButton("Goto setpoint (A1)")
         self.btn_goto_zero = QPushButton("Goto zero (A2)")
-        lamp_g.addWidget(self.btn_hold, 4, 0, 1, 3)
-        lamp_g.addWidget(self.btn_goto_set, 5, 0, 1, 3)
-        lamp_g.addWidget(self.btn_goto_zero, 6, 0, 1, 3)
+        b3t_g.addWidget(self.btn_hold, 4, 0, 1, 3)
+        b3t_g.addWidget(self.btn_goto_set, 5, 0, 1, 3)
+        b3t_g.addWidget(self.btn_goto_zero, 6, 0, 1, 3)
 
         # Live magnet readbacks
         mag_live = QGroupBox("Magnet live readbacks")
@@ -1329,7 +1481,7 @@ class MainWindow(QMainWindow):
         self.lbl_mag_status = QLabel("")
         self.lbl_mag_status.setWordWrap(True)
 
-        mag_layout.addWidget(lamp_ctrl)
+        mag_layout.addWidget(b3t_ctrl)
         mag_layout.addWidget(mag_live)
         mag_layout.addWidget(self.lbl_mag_status)
 
@@ -1441,8 +1593,8 @@ class MainWindow(QMainWindow):
         self.btn_auto_stop.setEnabled(auto_pc)
 
     def update_mag_mode_enables(self, mode: str):
-        lamp = (mode == "LAMP")
-        # LAMP control widgets enabled only in LAMP mode; BUMP is read-only
+        b3t = (mode == "B3T")
+        # B3T control widgets enabled only in B3T mode; BUMP is read-only
         for w in (
             self.cmb_control_state, self.btn_apply_control,
             self.cmb_polarity, self.btn_apply_polarity,
@@ -1450,7 +1602,7 @@ class MainWindow(QMainWindow):
             self.spn_sweeprate, self.btn_apply_sweeprate,
             self.btn_hold, self.btn_goto_set, self.btn_goto_zero
         ):
-            w.setEnabled(lamp)
+            w.setEnabled(b3t)
 
     def refresh_ports(self):
         ports = list_com_ports()  # or list_com_ports_verbose()
@@ -1635,7 +1787,12 @@ class MainWindow(QMainWindow):
                 I0_A=telem["I0_A"],
                 I2_A=telem["I2_A"],
                 B_T=telem["B_T"],
+                event=telem["event"],
             ))
+        elif telem["event"] and self.rows:
+            # Sent after the last row, just before the recording stopped
+            last = self.rows[-1]
+            last.event = "; ".join(e for e in (last.event, telem["event"]) if e)
 
     # ---------------- CSV I/O ----------------
 
@@ -1668,6 +1825,7 @@ class MainWindow(QMainWindow):
                     I0_A=float(r["I0_A"]),
                     I2_A=float(r["I2_A"]),
                     B_T=float(r["B_T"]),
+                    event=r["event"] if isinstance(r.get("event"), str) else "",
                 ))
 
             for row in self.rows[-2000:]:
