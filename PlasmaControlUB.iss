@@ -13,6 +13,10 @@ Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
 
+[InstallDelete]
+; Libraries of the previous version: mixed with the new ones, they can stop the app from opening
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
 Source: "dist\PlasmaControlUB\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs
 ; The app loads these two from its own folder

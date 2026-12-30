@@ -19,9 +19,9 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
 
@@ -36,6 +36,42 @@ jobs:
 
       - name: Build the app
         run: pyinstaller --noconfirm PlasmaControlUB.spec
+
+      - name: Write the check that the app opens and closes
+        run: |
+          @'
+          param($dir)
+          $app = Start-Process "$dir\PlasmaControlUB.exe" -WorkingDirectory $dir -PassThru
+          $title = ''
+          for ($i = 0; $i -lt 60 -and $title -ne 'Plasma Control UB'; $i++) {
+            Start-Sleep 1
+            $app.Refresh()
+            if ($app.HasExited) { throw "The app closed by itself: $($app.ExitCode)" }
+            $title = $app.MainWindowTitle
+            if ($title -like 'Unhandled*') { break }
+          }
+          "Window: '$title' after $i s"
+          if ($title -ne 'Plasma Control UB') {
+            # Same app with a console, to see the error
+            $app.Kill()
+            (Get-Content PlasmaControlUB.spec) -replace 'console=False', 'console=True' | Set-Content console.spec
+            pyinstaller --noconfirm --log-level ERROR --distpath console --workpath console-build console.spec
+            Copy-Item console\PlasmaControlUB\PlasmaControlUB.exe "$dir\console.exe"
+            $c = Start-Process "$dir\console.exe" -WorkingDirectory $dir -PassThru -RedirectStandardError error.txt
+            if (-not $c.WaitForExit(30000)) { $c.Kill() }
+            Get-Content error.txt
+            throw 'The main window did not open'
+          }
+          Start-Sleep 5
+          $app.Refresh()
+          if ($app.HasExited -or -not $app.Responding) { throw 'The app does not stay open' }
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(15000)) { throw 'The app does not close' }
+          "Closed with exit code $($app.ExitCode)"
+          '@ | Set-Content check-app.ps1
+
+      - name: Open the app as built
+        run: ./check-app.ps1 dist\PlasmaControlUB
 
       - name: Build the installer
         run: |
@@ -63,23 +99,7 @@ jobs:
           Get-ItemProperty 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |
             Where-Object DisplayName -like 'Plasma Control*' | Format-List DisplayName, DisplayVersion, InstallLocation
           if ((Get-FileHash "$dir\PlasmaControlUB.exe").Hash -ne (Get-FileHash dist\PlasmaControlUB\PlasmaControlUB.exe).Hash) { throw 'The old exe is still there' }
-
-          $app = Start-Process "$dir\PlasmaControlUB.exe" -WorkingDirectory $dir -PassThru
-          $title = ''
-          for ($i = 0; $i -lt 60 -and $title -ne 'Plasma Control UB'; $i++) {
-            Start-Sleep 1
-            $app.Refresh()
-            if ($app.HasExited) { throw "The app closed by itself: $($app.ExitCode)" }
-            $title = $app.MainWindowTitle
-          }
-          "Window: '$title' after $i s"
-          if ($title -ne 'Plasma Control UB') { throw 'The main window did not open' }
-          Start-Sleep 5
-          $app.Refresh()
-          if ($app.HasExited -or -not $app.Responding) { throw 'The app does not stay open' }
-          $app.CloseMainWindow() | Out-Null
-          if (-not $app.WaitForExit(15000)) { throw 'The app does not close' }
-          "Closed with exit code $($app.ExitCode)"
+          ./check-app.ps1 $dir
 
       - name: Save it in a draft release
         env:
