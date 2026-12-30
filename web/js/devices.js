@@ -5,7 +5,7 @@ import { mono, sleep } from "./timers.js";
 export const SERIAL_OPTIONS = {
   RF: { baudRate: 9600, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" },
   CITO: { baudRate: 115200, dataBits: 8, stopBits: 1, parity: "even", flowControl: "none" },
-  LAMP: { baudRate: 9600, dataBits: 8, stopBits: 2, parity: "none", flowControl: "none" },
+  B3T: { baudRate: 9600, dataBits: 8, stopBits: 2, parity: "none", flowControl: "none" },
   BUMP: { baudRate: 115200, dataBits: 8, stopBits: 1, parity: "none", flowControl: "none" },
 };
 
@@ -243,7 +243,7 @@ export class CitoGenerator {
 }
 
 /** Oxford IPS120-10, ASCII commands ended by CR. */
-export class LampMagnet {
+export class B3TMagnet {
   static B_PER_AMP_T = 0.032458; // B[T] = R0[A] * 0.032458
   static REPLY_TIMEOUT_MS = 200;
 
@@ -263,7 +263,7 @@ export class LampMagnet {
     return this.lane.run(async () => {
       this.link.flush(); // a late reply must never be taken for this one
       await this.link.write([...cmd].map((c) => c.charCodeAt(0)).concat(13));
-      return this.link.readLine(LampMagnet.REPLY_TIMEOUT_MS);
+      return this.link.readLine(B3TMagnet.REPLY_TIMEOUT_MS);
     }, opts);
   }
 
@@ -280,7 +280,7 @@ export class LampMagnet {
 
   /** Current at the last quench or voltage limit [A]. */
   async readTripA() { return parseNumber((await this.ask("R17")).slice(1)); }
-  /** Raw reply to "examine status". Read-only; see decodeLampStatus. */
+  /** Raw reply to "examine status". Read-only; see decodeB3TStatus. */
   readStatus() { return this.ask("X"); }
 
   static MAX_SWEEP = 25; // A/min
@@ -289,7 +289,7 @@ export class LampMagnet {
 
   /** Sweep-rate limit [A/min] for the last measured current. */
   static maxSweepRate(r2A) {
-    return Math.abs(r2A) > LampMagnet.HIGH_CURRENT_A ? LampMagnet.MAX_SWEEP_HIGH : LampMagnet.MAX_SWEEP;
+    return Math.abs(r2A) > B3TMagnet.HIGH_CURRENT_A ? B3TMagnet.MAX_SWEEP_HIGH : B3TMagnet.MAX_SWEEP;
   }
 }
 
@@ -299,7 +299,7 @@ const flags = (n, names) => Object.entries(names).filter(([bit]) => n & bit).map
  * Decodes "XmnAnCnHnMmnPmn" (IPS120-10 handbook, section 6.1), or returns null.
  * P is left out: the handbook says to ignore it on this model.
  */
-export function decodeLampStatus(reply) {
+export function decodeB3TStatus(reply) {
   const m = /^X(\d)(\d)A(\d)C(\d)H(\d)M(\d)(\d)P\d\d$/.exec(reply);
   if (!m) return null;
   const [sys, lim, a, c, h, mode, sweep] = m.slice(1).map(Number);

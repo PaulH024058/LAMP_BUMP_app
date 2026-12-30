@@ -95,7 +95,7 @@ export class SimCito extends SimLink {
   }
 }
 
-export class SimLamp extends SimLink {
+export class SimB3T extends SimLink {
   constructor() {
     super();
     // As after power-up: local control, output clamped
@@ -174,4 +174,4 @@ export class SimBump extends SimLink {
   }
 }
 
-export const simLink = (type) => new { RF: SimRF, CITO: SimCito, LAMP: SimLamp, BUMP: SimBump }[type]();
+export const simLink = (type) => new { RF: SimRF, CITO: SimCito, B3T: SimB3T, BUMP: SimBump }[type]();

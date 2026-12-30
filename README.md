@@ -12,7 +12,7 @@ This application is a **standalone graphical control and acquisition software** 
 It provides:
 
 - Control and monitoring of a **13.56 MHz RF generator and matching network**
-- Control and monitoring of a **superconducting magnet power supply (LAMP – Oxford IPS120-10)**
+- Control and monitoring of a **superconducting magnet power supply (B3T – Oxford IPS120-10)**
 - Optional magnetic field measurement using **BUMP (Arduino-based probe)**
 - **Real-time plotting**, **data logging**, and **CSV export**
 - A **safe, software-enforced workflow** adapted to laboratory constraints
@@ -41,7 +41,7 @@ The application is written in **Python (PySide6)** and can be compiled into a **
 
 ### Magnet Control
 
-#### LAMP (Oxford IPS120-10)
+#### B3T (Oxford IPS120-10)
 - Full **remote control** via RS-232
 - Control modes:
   - Local & Locked
@@ -86,7 +86,7 @@ B = Icoil × 0.0189 + 0.0037
 
 The application enforces **software-level safety rules**.
 
-### Magnet Sweep Rate (LAMP)
+### Magnet Sweep Rate (B3T)
 
 * Units: **A/min**
 * Maximum allowed:
@@ -117,7 +117,7 @@ The application enforces **software-level safety rules**.
     * Right axis: B [T]
 * **Right panel**
 
-  * Magnet control (LAMP / BUMP)
+  * Magnet control (B3T / BUMP)
   * Control state, polarity, setpoint, sweep rate
   * Activity buttons
   * Live magnet readbacks
@@ -174,7 +174,7 @@ It talks to the instruments through the Web Serial API.
 * CSV files are interchangeable with the desktop app
 * The setpoint can be entered in tesla. It is converted with the factor above and always sent in amperes
 * **Curves** chooses what is plotted, and shows or hides the event markers
-* **LAMP status** shows quench and faults, limits, clamped output, control state and switch heater, as
+* **B3T status** shows quench and faults, limits, clamped output, control state and switch heater, as
   reported by the power supply. A quench raises an alarm with the trip current. If the supply is clamped,
   as after power-up, send Hold before Go to setpoint
 * **RF generator type**: 13.56 MHz with matchbox, or 60 MHz Comet cito (RS-232, up to 600 W: RF ON/OFF,

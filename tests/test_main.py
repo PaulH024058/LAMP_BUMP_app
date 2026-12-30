@@ -174,7 +174,7 @@ class Worker(unittest.TestCase):
         self.assertEqual(w.auto_step, 60)
 
 
-class FakeLamp:
+class FakeB3T:
     B_PER_AMP_T = 0.03
     MAX_SWEEP, MAX_SWEEP_HIGH, HIGH_CURRENT_A = 25.0, 20.0, 10.0
 
@@ -197,12 +197,12 @@ class FakeLamp:
 class Sweep(unittest.TestCase):
     def check(self, i, rate, reply="S"):
         w = app.DeviceManagerWorker()
-        lamp = FakeLamp(i, rate, reply)
+        b3t = FakeB3T(i, rate, reply)
         self.messages = []
         w.status.connect(self.messages.append, Qt.DirectConnection)
         for _ in range(3):
-            w._limit_sweep(lamp, i)
-        return lamp.sent
+            w._limit_sweep(b3t, i)
+        return b3t.sent
 
     def test_limit(self):
         self.assertEqual(self.check(10.5, 25.0), [20.0])

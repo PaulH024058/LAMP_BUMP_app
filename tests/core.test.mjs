@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DeviceManager } from "../web/js/manager.js";
-import { RFGenerator, CitoGenerator, LampMagnet, BumpMagnet, CommandLane, parseNumber, decodeLampStatus } from "../web/js/devices.js";
+import { RFGenerator, CitoGenerator, B3TMagnet, BumpMagnet, CommandLane, parseNumber, decodeB3TStatus } from "../web/js/devices.js";
 import { SerialLink } from "../web/js/links.js";
-import { SimRF, SimCito, SimLamp, SimBump } from "../web/js/sim.js";
+import { SimRF, SimCito, SimB3T, SimBump } from "../web/js/sim.js";
 import { uploadSketch } from "../web/js/uploader.js";
 import { FIRMWARE } from "../web/js/bump-firmware.js";
 import { ByteLink } from "../web/js/links.js";
@@ -38,9 +38,9 @@ const connectRf = async (m, link = new SimRF()) => {
   await until(() => m.rf);
   return link;
 };
-const connectLamp = async (m, link = new SimLamp()) => {
-  m.send({ kind: "connect_mag", mode: "LAMP", link, label: "sim" });
-  await until(() => m.lamp && !m.current);
+const connectB3T = async (m, link = new SimB3T()) => {
+  m.send({ kind: "connect_mag", mode: "B3T", link, label: "sim" });
+  await until(() => m.b3t && !m.current);
   return link;
 };
 
@@ -130,8 +130,8 @@ test("optimizer lowers reflected power, stops on RF OFF and never parks on a wor
     assert.equal(link.log.filter((f) => f[1] === 0x45).length, n);
   }));
 
-test("LAMP: exact commands, refusals are reported, field comes from R0", () => withManager({}, async (m) => {
-  const link = await connectLamp(m);
+test("B3T: exact commands, refusals are reported, field comes from R0", () => withManager({}, async (m) => {
+  const link = await connectB3T(m);
   m.send({ kind: "mag_setpoint", i_set_A: 1.5 });
   await until(() => m.messages.some((s) => s.includes("REFUSED")));
   link.log.length = 0;
@@ -144,11 +144,11 @@ test("LAMP: exact commands, refusals are reported, field comes from R0", () => w
   await until(() => link.state.i === 0.01);
   assert.deepEqual(link.log.filter((c) => !"RX".includes(c[0])), ["C3", "I0.010", "S24", "P4", "A1"]);
   await until(() => m.telemetry.at(-1)?.row.I0_A === 0.01);
-  assert.equal(m.telemetry.at(-1).row.B_T, 0.01 * LampMagnet.B_PER_AMP_T);
+  assert.equal(m.telemetry.at(-1).row.B_T, 0.01 * B3TMagnet.B_PER_AMP_T);
 }));
 
-test("LAMP sweep rate: 25 A/min, 20 above 10 A, either polarity", () => withManager({}, async (m) => {
-  const link = await connectLamp(m);
+test("B3T sweep rate: 25 A/min, 20 above 10 A, either polarity", () => withManager({}, async (m) => {
+  const link = await connectB3T(m);
   link.state.control = 3;
   for (const [i, asked, sent] of [[5, 100, 25], [10.5, 100, 20], [-10.5, 25, 20], [10.5, 12, 12]]) {
     link.state.i = i;
@@ -158,17 +158,17 @@ test("LAMP sweep rate: 25 A/min, 20 above 10 A, either polarity", () => withMana
   }
 }));
 
-test("LAMP: the limit is right for a command sent just after connecting", () => withManager({}, async (m) => {
-  const link = new SimLamp();
+test("B3T: the limit is right for a command sent just after connecting", () => withManager({}, async (m) => {
+  const link = new SimB3T();
   Object.assign(link.state, { control: 3, i: 50 });
-  m.send({ kind: "connect_mag", mode: "LAMP", link, label: "sim" });
+  m.send({ kind: "connect_mag", mode: "B3T", link, label: "sim" });
   m.send({ kind: "mag_sweeprate", s_Amin: 25 });
   await until(() => link.state.rate !== 5);
   assert.equal(link.state.rate, 20);
 }));
 
 test("Hold wins over a waiting Go to setpoint", () => withManager({ magGapS: 0.03 }, async (m) => {
-  const link = await connectLamp(m);
+  const link = await connectB3T(m);
   link.state.control = 3;
   m.send({ kind: "mag_activity", a: 1 });
   m.send({ kind: "mag_activity", a: 0 });
@@ -178,7 +178,7 @@ test("Hold wins over a waiting Go to setpoint", () => withManager({ magGapS: 0.0
 }));
 
 test("C3, Hold, Go to setpoint clicked quickly work from power-up", () => withManager({ magGapS: 0.02 }, async (m) => {
-  const link = await connectLamp(m); // local and clamped
+  const link = await connectB3T(m); // local and clamped
   await sleep(60); // in the middle of a cycle
   m.send({ kind: "mag_control_state", c: 3 });
   m.send({ kind: "mag_activity", a: 0 });
@@ -188,11 +188,11 @@ test("C3, Hold, Go to setpoint clicked quickly work from power-up", () => withMa
 }));
 
 test("a late magnet reply is not taken for the next one", async () => {
-  const link = new SimLamp();
-  const lamp = new LampMagnet(link);
-  await lamp.open();
+  const link = new SimB3T();
+  const b3t = new B3TMagnet(link);
+  await b3t.open();
   link._push([..."R+99.0\r"].map((c) => c.charCodeAt(0)));
-  assert.equal(await lamp.readR0A(), 0);
+  assert.equal(await b3t.readR0A(), 0);
 });
 
 test("BUMP: calibration, newest value only, NaN when the stream stops", async () => {
@@ -212,7 +212,7 @@ test("BUMP: calibration, newest value only, NaN when the stream stops", async ()
 });
 
 test("recording contains only rows taken after it starts", () => withManager({}, async (m) => {
-  await connectLamp(m);
+  await connectB3T(m);
   m.send({ kind: "start_recording" });
   await until(() => m.telemetry.filter((t) => t.recorded).length >= 3);
   m.send({ kind: "stop_recording" });
@@ -282,7 +282,7 @@ test("an unplugged generator is reported and released", () => withManager({}, as
 }));
 
 test("sweep is slowed down near 10 A, also when the rate was set on the front panel", () => withManager({}, async (m) => {
-  const link = await connectLamp(m);
+  const link = await connectB3T(m);
   Object.assign(link.state, { control: 3, i: 9.9, rate: 25, set: 50, activity: 1 });
   await until(() => link.state.rate === 20);
   assert.ok(Math.abs(link.state.i) < 10.2);
@@ -295,7 +295,7 @@ test("sweep is slowed down near 10 A, also when the rate was set on the front pa
 }));
 
 test("no slowdown at low current or at an allowed rate", () => withManager({}, async (m) => {
-  const link = await connectLamp(m);
+  const link = await connectB3T(m);
   Object.assign(link.state, { control: 3, i: 5, rate: 25 });
   await sleep(300);
   link.state.rate = 12;
@@ -307,7 +307,7 @@ test("no slowdown at low current or at an allowed rate", () => withManager({}, a
 test("a refused slowdown is reported once", () => withManager({}, async (m) => {
   const warnings = [];
   m.addEventListener("warning", (e) => warnings.push(e.detail.text));
-  const link = await connectLamp(m); // local mode
+  const link = await connectB3T(m); // local mode
   Object.assign(link.state, { i: 30, rate: 25 });
   await sleep(500);
   assert.equal(warnings.length, 1);
@@ -318,7 +318,7 @@ test("history: settings at the start, then each command with its time", () => wi
   const history = [];
   m.addEventListener("history", (e) => history.push(e.detail));
   await connectRf(m);
-  await connectLamp(m);
+  await connectB3T(m);
   m.send({ kind: "set_power", power_w: 80 });
   await until(() => m.rf && m.messages.some((s) => s.includes("80 W")));
   assert.equal(history.length, 0);
@@ -335,17 +335,17 @@ test("history: settings at the start, then each command with its time", () => wi
 }));
 
 test("status: every field of the handbook", () => {
-  const s = decodeLampStatus("X00A1C3H1M11P03");
+  const s = decodeB3TStatus("X00A1C3H1M11P03");
   assert.deepEqual([s.system, s.limits, s.activity, s.control, s.heater, s.sweep, s.remote, s.clamped, s.switchClosed],
     [[], [], "To setpoint", "Remote & Unlocked", "On", "Sweeping", true, false, false]);
-  const q = decodeLampStatus("X12A4C2H2M40P00");
+  const q = decodeB3TStatus("X12A4C2H2M40P00");
   assert.ok(q.quenched && q.clamped && q.switchClosed && !q.remote);
   assert.deepEqual([q.system, q.limits, q.profile, q.sweep], [["Quenched"], ["Negative voltage limit"], "slow", "At rest"]);
-  assert.deepEqual(decodeLampStatus("X48A0C5H5M02P00").system, ["Warming up"]);
-  assert.deepEqual(decodeLampStatus("X48A0C5H5M02P00").limits, ["Outside positive current limit"]);
-  assert.equal(decodeLampStatus("X48A0C5H5M02P00").control, "Auto-run-down");
-  assert.ok(decodeLampStatus("X80A0C1H5M03P00").heaterFault);
-  for (const bad of ["", "X", "?X", "R+1.0", "X00A1C3H1M11", "X00A1C3H1M11P031"]) assert.equal(decodeLampStatus(bad), null);
+  assert.deepEqual(decodeB3TStatus("X48A0C5H5M02P00").system, ["Warming up"]);
+  assert.deepEqual(decodeB3TStatus("X48A0C5H5M02P00").limits, ["Outside positive current limit"]);
+  assert.equal(decodeB3TStatus("X48A0C5H5M02P00").control, "Auto-run-down");
+  assert.ok(decodeB3TStatus("X80A0C1H5M03P00").heaterFault);
+  for (const bad of ["", "X", "?X", "R+1.0", "X00A1C3H1M11", "X00A1C3H1M11P031"]) assert.equal(decodeB3TStatus(bad), null);
 });
 
 test("quench alarm: raised once with the trip current, logged, and cleared", () => withManager({}, async (m) => {
@@ -353,7 +353,7 @@ test("quench alarm: raised once with the trip current, logged, and cleared", () 
   const history = [];
   m.addEventListener("warning", (e) => warnings.push(e.detail.text));
   m.addEventListener("history", (e) => history.push(e.detail.text));
-  const link = await connectLamp(m);
+  const link = await connectB3T(m);
   Object.assign(link.state, { control: 3, activity: 0, i: 42 });
   m.send({ kind: "start_recording" });
   await until(() => m.telemetry.at(-1)?.magStatus?.activity === "Hold");
@@ -370,10 +370,10 @@ test("quench alarm: raised once with the trip current, logged, and cleared", () 
 }));
 
 test("an unreadable status leaves the readings alone and is reported once", () => withManager({}, async (m) => {
-  const link = new SimLamp();
+  const link = new SimB3T();
   const handle = link.handle.bind(link);
   link.handle = (c) => (c === "X" ? "?X" : handle(c));
-  await connectLamp(m, link);
+  await connectB3T(m, link);
   await until(() => m.telemetry.length > 6);
   assert.equal(m.telemetry.at(-1).magStatus, null);
   assert.equal(m.telemetry.at(-1).row.I0_A, 0);

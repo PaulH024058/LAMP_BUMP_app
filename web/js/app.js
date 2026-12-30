@@ -1,6 +1,6 @@
 import { useWorkerTimers } from "./timers.js";
 import { SerialLink } from "./links.js";
-import { SERIAL_OPTIONS, LampMagnet, CitoGenerator } from "./devices.js";
+import { SERIAL_OPTIONS, B3TMagnet, CitoGenerator } from "./devices.js";
 import { uploadSketch } from "./uploader.js";
 import { DeviceManager } from "./manager.js";
 import { simLink } from "./sim.js";
@@ -149,11 +149,11 @@ function refresh() {
   $("power").max = cito ? CitoGenerator.MAX_W : 5000;
   $("bump-options").hidden = $("mag-mode").value !== "BUMP";
   $("btn-upload").disabled = connected.mag || connecting.mag || $("sim").checked;
-  const lamp = connected.mag && $("mag-mode").value === "LAMP";
-  $("lamp-controls").disabled = !lamp;
-  $("btn-hold").disabled = !lamp;
-  $("mag-status").hidden = !lamp;
-  $("btn-quench").hidden = !(lamp && $("sim").checked);
+  const b3t = connected.mag && $("mag-mode").value === "B3T";
+  $("b3t-controls").disabled = !b3t;
+  $("btn-hold").disabled = !b3t;
+  $("mag-status").hidden = !b3t;
+  $("btn-quench").hidden = !(b3t && $("sim").checked);
   $("mag-mode").disabled = connected.mag || connecting.mag;
   $("btn-start").disabled = recording;
   $("btn-stop").disabled = !recording;
@@ -280,18 +280,18 @@ on("btn-goto-zero", () => mgr.send({ kind: "mag_activity", a: 2 }));
 $("match").addEventListener("change", refresh);
 $("sim").addEventListener("change", refresh);
 $("mag-mode").addEventListener("change", refresh);
-on("btn-quench", () => mgr.lamp?.link.quench?.());
+on("btn-quench", () => mgr.b3t?.link.quench?.());
 on("alert-close", () => { $("alert").hidden = true; });
 
 // ---------- setpoint unit ----------
 
-const perUnit = () => ($("setpoint-unit").value === "T" ? LampMagnet.B_PER_AMP_T : 1); // unit per ampere
+const perUnit = () => ($("setpoint-unit").value === "T" ? B3TMagnet.B_PER_AMP_T : 1); // unit per ampere
 const setpointA = () => num("setpoint") / perUnit();
 
 function showEquivalent() {
   const v = $("setpoint").valueAsNumber;
   const tesla = $("setpoint-unit").value === "T";
-  const other = tesla ? `${(v / perUnit()).toFixed(3)} A` : `${(v * LampMagnet.B_PER_AMP_T).toFixed(4)} T`;
+  const other = tesla ? `${(v / perUnit()).toFixed(3)} A` : `${(v * B3TMagnet.B_PER_AMP_T).toFixed(4)} T`;
   $("setpoint-equiv").textContent = Number.isNaN(v) ? "" : `= ${other}`;
 }
 let setpointUnit = 1;

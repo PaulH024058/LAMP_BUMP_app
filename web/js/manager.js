@@ -3,7 +3,7 @@
 // "autoPc", "warning", "history" as events with the payload in event.detail.
 
 import { mono, sleep, after } from "./timers.js";
-import { RFGenerator, CitoGenerator, LampMagnet, BumpMagnet, decodeLampStatus } from "./devices.js";
+import { RFGenerator, CitoGenerator, B3TMagnet, BumpMagnet, decodeB3TStatus } from "./devices.js";
 
 const COMM_GRACE_S = 2;
 const AUTO_MIN_STEP = 1;
@@ -20,14 +20,14 @@ export class DeviceManager extends EventTarget {
     this.running = false;
 
     this.rf = null;
-    this.lamp = null;
+    this.b3t = null;
     this.bump = null;
     this.rfLastOk = this.magLastOk = -Infinity;
     this.cycleS = 0;
     this.lastR2 = NaN;
     this.lastSweep = NaN; // last rate the magnet accepted
     this.slowdownFailed = false;
-    this.magStatus = null; // decoded status of the LAMP supply, null if unknown
+    this.magStatus = null; // decoded status of the B3T supply, null if unknown
     this.magAlarms = new Set(); // alarms now active, each reported once
     this.badStatusSeen = false;
 
@@ -146,13 +146,13 @@ export class DeviceManager extends EventTarget {
     return this.rf;
   }
 
-  _needLamp() {
-    if (!this.lamp) throw new Error("LAMP magnet not connected");
-    return this.lamp;
+  _needB3T() {
+    if (!this.b3t) throw new Error("B3T magnet not connected");
+    return this.b3t;
   }
 
   /** Reports what the magnet answered: it echoes accepted commands and starts refusals with "?". */
-  _lampReply(reply, text, key) {
+  _b3tReply(reply, text, key) {
     if (reply === null) return false;
     if (reply.startsWith("?")) this._event(`${text}: REFUSED by the magnet (${reply})`, "error");
     else if (reply === "") this._event(`${text}: sent, but the magnet did not answer`, "error");
@@ -164,8 +164,8 @@ export class DeviceManager extends EventTarget {
   }
 
   async _activity(cmd, opts) {
-    const reply = await this._needLamp().setActivity(cmd.a, opts);
-    this._lampReply(reply, `Magnet activity A${cmd.a} (${["Hold", "Go to setpoint", "Go to zero"][cmd.a]})`, "mag.activity");
+    const reply = await this._needB3T().setActivity(cmd.a, opts);
+    this._b3tReply(reply, `Magnet activity A${cmd.a} (${["Hold", "Go to setpoint", "Go to zero"][cmd.a]})`, "mag.activity");
   }
 
   async _execute(cmd) {
@@ -213,26 +213,26 @@ export class DeviceManager extends EventTarget {
         this.rfGapS = cmd.rf_gap_s;
         this.magGapS = cmd.mag_gap_s;
         if (this.rf) this.rf.lane.gapS = this.rfGapS;
-        if (this.lamp) this.lamp.lane.gapS = this.magGapS;
+        if (this.b3t) this.b3t.lane.gapS = this.magGapS;
         this._status(`Timing set: poll=${this.pollS.toFixed(2)}s, RF gap=${this.rfGapS.toFixed(2)}s, magnet gap=${this.magGapS.toFixed(2)}s`);
         return;
 
       case "mag_control_state":
-        return this._lampReply(await this._needLamp().setControl(cmd.c), `Magnet control C${cmd.c}`, "mag.control");
+        return this._b3tReply(await this._needB3T().setControl(cmd.c), `Magnet control C${cmd.c}`, "mag.control");
       case "mag_activity": return this._activity(cmd, opts);
       case "mag_setpoint":
-        return this._lampReply(await this._needLamp().setSetpointA(cmd.i_set_A),
+        return this._b3tReply(await this._needB3T().setSetpointA(cmd.i_set_A),
           `Magnet setpoint ${cmd.i_set_A.toFixed(3)} A`, "mag.setpoint");
       case "mag_sweeprate": {
-        const s = Math.max(0, Math.min(cmd.s_Amin, LampMagnet.maxSweepRate(this.lastR2)));
+        const s = Math.max(0, Math.min(cmd.s_Amin, B3TMagnet.maxSweepRate(this.lastR2)));
         const clamped = s !== cmd.s_Amin ? ` (clamped, requested ${cmd.s_Amin.toFixed(0)})` : "";
-        if (this._lampReply(await this._needLamp().setSweepRate(s),
+        if (this._b3tReply(await this._needB3T().setSweepRate(s),
           `Magnet sweep rate ${s.toFixed(0)} A/min${clamped}`, "mag.sweep")) this.lastSweep = s;
         return;
       }
       case "mag_polarity":
         if (![0, 1, 2, 4].includes(cmd.p)) throw new Error("Polarity must be P0/P1/P2/P4");
-        return this._lampReply(await this._needLamp().setPolarity(cmd.p), `Magnet polarity P${cmd.p}`, "mag.polarity");
+        return this._b3tReply(await this._needB3T().setPolarity(cmd.p), `Magnet polarity P${cmd.p}`, "mag.polarity");
       default: throw new Error("unknown command");
     }
   }
@@ -275,8 +275,8 @@ export class DeviceManager extends EventTarget {
 
   async _connectMag({ mode, link, label }) {
     await this._disconnectMag(true);
-    const lamp = mode === "LAMP";
-    const mag = lamp ? new LampMagnet(link, { gapS: this.magGapS }) : new BumpMagnet(link);
+    const b3t = mode === "B3T";
+    const mag = b3t ? new B3TMagnet(link, { gapS: this.magGapS }) : new BumpMagnet(link);
     link.onLost = () => this._lost("mag", mag);
     try {
       await mag.open();
@@ -286,8 +286,8 @@ export class DeviceManager extends EventTarget {
       this._status(`Magnet connect failed: ${e.message}`, "error");
       return;
     }
-    if (lamp) {
-      this.lamp = mag;
+    if (b3t) {
+      this.b3t = mag;
       // Known before the first command, because the sweep-rate limit depends on it.
       const r2 = await mag.readR2A();
       if (!Number.isNaN(r2)) this.lastR2 = r2;
@@ -300,8 +300,8 @@ export class DeviceManager extends EventTarget {
   }
 
   async _disconnectMag(quiet = false) {
-    const mag = this.lamp ?? this.bump;
-    this.lamp = this.bump = null;
+    const mag = this.b3t ?? this.bump;
+    this.b3t = this.bump = null;
     this.magLastOk = -Infinity;
     if (mag) await mag.close();
     this._emit("magConnected", { ok: false });
@@ -319,12 +319,12 @@ export class DeviceManager extends EventTarget {
       this._disconnectRf(true);
       this._emit("warning", { which, text: "RF generator link lost. RF may still be ON: check the generator." });
       this._event("RF generator link lost", "error");
-    } else if (which === "mag" && (this.lamp === device || this.bump === device)) {
-      const lamp = this.lamp === device;
+    } else if (which === "mag" && (this.b3t === device || this.bump === device)) {
+      const b3t = this.b3t === device;
       this._disconnectMag(true);
       this._emit("warning", {
         which,
-        text: lamp
+        text: b3t
           ? "Magnet link lost. A running sweep continues: check the power supply."
           : "BUMP probe link lost.",
       });
@@ -417,20 +417,20 @@ export class DeviceManager extends EventTarget {
    * It never speeds the sweep up again. The rate is read back from the power supply,
    * so a rate set on the front panel counts too.
    */
-  async _limitSweep(lamp, r2) {
-    const { MAX_SWEEP, MAX_SWEEP_HIGH, HIGH_CURRENT_A } = LampMagnet;
+  async _limitSweep(b3t, r2) {
+    const { MAX_SWEEP, MAX_SWEEP_HIGH, HIGH_CURRENT_A } = B3TMagnet;
     if (!(Math.abs(r2) + (MAX_SWEEP / 60) * this.cycleS > HIGH_CURRENT_A)) {
       this.slowdownFailed = false;
       return;
     }
-    const read = await lamp.readSweepRate();
+    const read = await b3t.readSweepRate();
     const rate = Number.isNaN(read) ? this.lastSweep : read;
     if (rate <= MAX_SWEEP_HIGH) {
       this.slowdownFailed = false;
       return;
     }
     if (this.slowdownFailed) return; // already reported
-    const reply = Number.isNaN(rate) ? "" : await lamp.setSweepRate(MAX_SWEEP_HIGH);
+    const reply = Number.isNaN(rate) ? "" : await b3t.setSweepRate(MAX_SWEEP_HIGH);
     if (reply && !reply.startsWith("?")) {
       this.lastSweep = MAX_SWEEP_HIGH;
       this._event(`Magnet sweep rate ${MAX_SWEEP_HIGH} A/min (slowed automatically near ${HIGH_CURRENT_A} A, was ${rate.toFixed(0)})`, "info", "mag.sweep");
@@ -447,10 +447,10 @@ export class DeviceManager extends EventTarget {
   // ---------- magnet status ----------
 
   /** Reads the status and reports each alarm once, when it appears. */
-  async _checkStatus(lamp) {
-    const reply = await lamp.readStatus();
-    const s = decodeLampStatus(reply);
-    if (this.lamp !== lamp) return;
+  async _checkStatus(b3t) {
+    const reply = await b3t.readStatus();
+    const s = decodeB3TStatus(reply);
+    if (this.b3t !== b3t) return;
     this.magStatus = s;
     if (!s) {
       if (reply && !this.badStatusSeen) {
@@ -467,7 +467,7 @@ export class DeviceManager extends EventTarget {
       if (before.has(alarm)) continue;
       let text = `MAGNET ALARM: ${alarm}`;
       if (alarm === "Quenched") {
-        const trip = await lamp.readTripA();
+        const trip = await b3t.readTripA();
         text = `MAGNET QUENCH detected${Number.isNaN(trip) ? "" : ` (trip current ${trip.toFixed(3)} A)`}`;
       }
       this._event(text, "error");
@@ -522,7 +522,7 @@ export class DeviceManager extends EventTarget {
       I0_A: NaN, I2_A: NaN, B_T: NaN,
     };
 
-    const { rf, lamp, bump } = this;
+    const { rf, b3t, bump } = this;
     if (rf) {
       try {
         await rf.readInto(t);
@@ -531,16 +531,16 @@ export class DeviceManager extends EventTarget {
         this.rfLastOk = mono();
       }
     }
-    if (lamp) {
+    if (b3t) {
       try {
-        t.I0_A = await lamp.readR0A();
-        t.I2_A = await lamp.readR2A();
-        await this._limitSweep(lamp, Number.isNaN(t.I2_A) ? t.I0_A : t.I2_A);
-        await this._checkStatus(lamp);
+        t.I0_A = await b3t.readR0A();
+        t.I2_A = await b3t.readR2A();
+        await this._limitSweep(b3t, Number.isNaN(t.I2_A) ? t.I0_A : t.I2_A);
+        await this._checkStatus(b3t);
       } catch { /* shown by the communication light */ }
       if (!Number.isNaN(t.I2_A)) this.lastR2 = t.I2_A;
-      t.B_T = t.I0_A * LampMagnet.B_PER_AMP_T;
-      if (this.lamp === lamp && anyNumber(t.I0_A, t.I2_A)) this.magLastOk = mono();
+      t.B_T = t.I0_A * B3TMagnet.B_PER_AMP_T;
+      if (this.b3t === b3t && anyNumber(t.I0_A, t.I2_A)) this.magLastOk = mono();
     } else if (bump) {
       t.B_T = bump.readB();
       if (!Number.isNaN(t.B_T)) this.magLastOk = mono();
