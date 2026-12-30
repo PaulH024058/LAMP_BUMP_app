@@ -21,6 +21,24 @@ The application is written in **Python (PySide6)** and can be compiled into a **
 
 ---
 
+## Test Status on the Real Instruments
+
+> **The communication with the B3T magnet, the Comet cito generator and the pressure gauges still needs to be tested
+> on the real instruments.** Until then, compare every value with the instrument's own display, and start at low
+> power and low current.
+
+| Instrument | Communication |
+| --- | --- |
+| RF generator 13.56 MHz and matchbox | Works on the real instrument |
+| BUMP probe (Arduino Uno R3), including **Upload sketch** | Works on the real instrument |
+| B3T magnet (Oxford IPS120-10) | **To be tested**, simulation only |
+| RF generator 60 MHz Comet cito | **To be tested**, simulation only |
+| Pressure: Pfeiffer TPG 362 | **To be tested**, simulation only |
+| Pressure: Balzers MaxiGauge TPG 256 A | **To be tested**, simulation only |
+| Pressure: MKS PR4000B and PR4000B-S | **To be tested**, simulation only |
+
+---
+
 ## Features
 
 ### RF Generator (13.56 MHz)
