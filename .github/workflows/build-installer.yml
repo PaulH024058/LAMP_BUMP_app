@@ -1,0 +1,92 @@
+# Builds the Windows app and its installer, checks that the installed app opens, and saves
+# the installer in a DRAFT release named after AppVersion in PlasmaControlUB.iss.
+# To make a new version: change AppVersion, push, then publish the draft on GitHub.
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [PlasmaControlUB.iss, PlasmaControlUB.spec, .github/workflows/build-installer.yml]
+
+permissions:
+  contents: write # to create the draft release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install the packages
+        run: |
+          pip install pyinstaller pyside6-essentials matplotlib pyserial pandas mplcursors pyfirmata
+          if ($LASTEXITCODE) { exit 1 }
+          pip freeze
+
+      - name: Test the Python app
+        run: python -m unittest discover tests
+
+      - name: Build the app
+        run: pyinstaller --noconfirm PlasmaControlUB.spec
+
+      - name: Build the installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --version 6.4.3 -y --no-progress }
+          & $iscc PlasmaControlUB.iss
+          if ($LASTEXITCODE) { exit 1 }
+          Get-FileHash installer\PlasmaControlUB_setup.exe | Format-List
+          (Get-Item installer\PlasmaControlUB_setup.exe).Length
+
+      - name: Install over the previous release and open the app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          function Install($file) {
+            $p = Start-Process $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            if ($p.ExitCode) { throw "$file failed: $($p.ExitCode)" }
+          }
+          gh release download --pattern PlasmaControlUB_setup.exe --dir previous
+          if ($LASTEXITCODE) { exit 1 }
+          Install previous\PlasmaControlUB_setup.exe
+          Install installer\PlasmaControlUB_setup.exe
+          $dir = "${env:ProgramFiles(x86)}\PlasmaControlUB"
+          foreach ($f in 'app.ico', 'splash_900x500.png') { if (-not (Test-Path "$dir\$f")) { throw "$f is missing" } }
+          Get-ItemProperty 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object DisplayName -like 'Plasma Control*' | Format-List DisplayName, DisplayVersion, InstallLocation
+          if ((Get-FileHash "$dir\PlasmaControlUB.exe").Hash -ne (Get-FileHash dist\PlasmaControlUB\PlasmaControlUB.exe).Hash) { throw 'The old exe is still there' }
+
+          $app = Start-Process "$dir\PlasmaControlUB.exe" -WorkingDirectory $dir -PassThru
+          $title = ''
+          for ($i = 0; $i -lt 60 -and $title -ne 'Plasma Control UB'; $i++) {
+            Start-Sleep 1
+            $app.Refresh()
+            if ($app.HasExited) { throw "The app closed by itself: $($app.ExitCode)" }
+            $title = $app.MainWindowTitle
+          }
+          "Window: '$title' after $i s"
+          if ($title -ne 'Plasma Control UB') { throw 'The main window did not open' }
+          Start-Sleep 5
+          $app.Refresh()
+          if ($app.HasExited -or -not $app.Responding) { throw 'The app does not stay open' }
+          $app.CloseMainWindow() | Out-Null
+          if (-not $app.WaitForExit(15000)) { throw 'The app does not close' }
+          "Closed with exit code $($app.ExitCode)"
+
+      - name: Save it in a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String PlasmaControlUB.iss -Pattern '^AppVersion=(.+)$').Matches[0].Groups[1].Value.Trim()
+          $tags = gh release list --limit 100 --json tagName --jq '.[].tagName'
+          if ($LASTEXITCODE) { exit 1 }
+          if ($tags -contains "v$version") { "Release v$version already exists: nothing saved."; exit 0 }
+          gh release create "v$version" installer\PlasmaControlUB_setup.exe --draft --target $env:GITHUB_SHA --title "Plasma Control UB v$version" --notes "Draft"

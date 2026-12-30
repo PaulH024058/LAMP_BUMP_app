@@ -1,6 +1,6 @@
 [Setup]
 AppName=Plasma Control UB
-AppVersion=0.0.9
+AppVersion=1.0
 AppPublisher=Universität Basel/ Paul Hiret
 AppPublisherURL=mailto:paul.hiret@unibas.ch
 DefaultDirName={pf}\PlasmaControlUB
@@ -15,6 +15,9 @@ WizardStyle=modern
 
 [Files]
 Source: "dist\PlasmaControlUB\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs
+; The app loads these two from its own folder
+Source: "app.ico"; DestDir: "{app}"
+Source: "splash_900x500.png"; DestDir: "{app}"
 
 [Icons]
 Name: "{group}\PlasmaControlUB"; Filename: "{app}\PlasmaControlUB.exe"

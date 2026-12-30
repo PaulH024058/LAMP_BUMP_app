@@ -298,15 +298,19 @@ Or use **Upload sketch** in the web version (Uno R3).
 
 ### Windows
 
+The installer is on the [Releases page](https://github.com/PaulH024058/LAMP_BUMP_app/releases/latest). It installs
+the desktop (Python) app. The 60 MHz cito, the pressure gauges and the B3T status are only in the web version.
+
+GitHub builds it: change `AppVersion` in `PlasmaControlUB.iss` and push. The workflow in `.github/workflows/`
+tests the app, builds the installer, checks that the installed app opens, and saves a **draft** release to publish.
+
+To build it on a Windows computer, with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+
 ```bash
-pyinstaller --onefile --windowed --icon=app.ico main.py
+pyinstaller PlasmaControlUB.spec
 ```
 
-If required:
-
-```bash
-pyinstaller --onefile --windowed --icon=app.ico --hidden-import=pyfirmata main.py
-```
+Then compile `PlasmaControlUB.iss` in Inno Setup. The result is `installer/PlasmaControlUB_setup.exe`.
 
 ---
 
