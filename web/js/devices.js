@@ -134,8 +134,8 @@ export function crc16(bytes) { // Modbus polynomial, but starting from 0
 }
 
 /**
- * Comet cito generator over RS-232. The protocol comes from the open-source InstrumentKit
- * driver, which was tested on a cito Plus 1310 (13.56 MHz), not on the 60 MHz model.
+ * Comet cito generator over RS-232, from its manual UM-cito-Air Cooled-A00 rev. 04 (A.7.11
+ * and A.8). The unit of the power readings (mW) comes from the open-source InstrumentKit driver.
  * Read:  [0A][41][parameter, 2 bytes][00 01][CRC]        -> [0A][41][n][n bytes][CRC]
  * Write: [0A][42][parameter, 2 bytes][value, 4 bytes][CRC] -> the same bytes back
  * Refused: [0A][other function][reason][CRC]
@@ -144,13 +144,13 @@ export class CitoGenerator {
   static ADDR = 0x0a;
   static MAX_W = 600;
   static REPLY_TIMEOUT_MS = 300;
-  static PARAM = { NAME: 10, RF: 1001, POWER_MW: 1206, FORWARD_MW: 8021, REFLECTED_MW: 8022 };
+  static PARAM = { NAME: 10, NOMINAL_W: 15, NOMINAL_KHZ: 16, RF: 1001, POWER_MW: 1206, FORWARD_MW: 8021, REFLECTED_MW: 8022 };
   static REASONS = {
-    0x01: "unknown parameter", 0x04: "invalid value", 0x05: "parameter not writable",
-    0x06: "parameter not readable", 0x07: "stop", 0x08: "not allowed", 0x09: "wrong data type",
-    0x0a: "internal error", 0x0b: "value too high", 0x0c: "value too low",
+    0x01: "unknown function", 0x02: "unknown parameter", 0x03: "value out of range",
+    0x04: "device failure", 0x05: "device busy", 0x08: "memory error", 0x80: "device exception",
   };
   hasMatchbox = false;
+  maxW = CitoGenerator.MAX_W;
 
   constructor(link, { gapS = 0 } = {}) {
     this.link = link;
@@ -170,7 +170,13 @@ export class CitoGenerator {
     try {
       name = String.fromCharCode(...await this._read(CitoGenerator.PARAM.NAME)).replace(/[^ -~]/g, "").trim();
     } catch { /* only a label */ }
-    return `Comet cito${name && ` "${name}"`}`;
+    let rating = "";
+    try {
+      const w = await this._readNumber(CitoGenerator.PARAM.NOMINAL_W);
+      if (w > 0) this.maxW = Math.min(w, CitoGenerator.MAX_W);
+      rating = `, ${w} W, ${await this._readNumber(CitoGenerator.PARAM.NOMINAL_KHZ) / 1000} MHz`;
+    } catch { /* only a label */ }
+    return `Comet cito${name && ` "${name}"`}${rating}`;
   }
   close() { return this.link.close(); }
 
@@ -240,7 +246,7 @@ export class CitoGenerator {
     }
   }
   setPowerW(w) {
-    if (!(w >= 0 && w <= CitoGenerator.MAX_W)) throw new Error(`Power must be from 0 to ${CitoGenerator.MAX_W} W`);
+    if (!(w >= 0 && w <= this.maxW)) throw new Error(`Power must be from 0 to ${this.maxW} W`);
     return this._write(CitoGenerator.PARAM.POWER_MW, Math.round(w * 1000));
   }
 }

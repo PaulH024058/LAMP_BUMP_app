@@ -138,8 +138,8 @@ const readMeta = () => ({ sample: $("sample").value, notes: $("notes").value });
 
 const GAUGE_NOTES = {
   TPG: "By USB, or RS-485 with an adapter. This model has no RS-232.",
-  MAXI: "By RS-232.",
-  MKS: "By RS-232. Baud rate and parity must match the controller. No answer? Try a null-modem cable.",
+  MAXI: "By RS-232, with a crossed (null-modem) cable.",
+  MKS: "By RS-232, with a crossed (null-modem) cable. In the controller, set IFACE to RS232, and the same baud rate and parity as here.",
 };
 
 function refresh() {

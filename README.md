@@ -180,10 +180,10 @@ It talks to the instruments through the Web Serial API.
 * **RF ON** in the RF control panel becomes **RF OFF** once RF is on, also if it was switched on at the generator
   (more than 5 W forward). The red **RF OFF** at the top right is always there
 * **RF generator type**: 13.56 MHz with matchbox, or 60 MHz Comet cito (RS-232, up to 600 W: RF ON/OFF,
-  power, forward and reflected power). The cito protocol comes from the open-source
-  [InstrumentKit](https://github.com/instrumentkit/InstrumentKit) driver for the cito Plus 1310 and **has not been
-  checked on the 60 MHz model**. Baud rate and parity must match those set in the generator
-* **Pressure**: Pfeiffer TPG 362, Balzers MaxiGauge (TPG 256 A) and MKS PR4000B. One of each can be connected at the
+  power, forward and reflected power). The cito commands come from its manual and **have not been tested on the
+  generator**: compare the powers with its display at low power first. If it refuses a command, check on it that
+  *Device → System → Remote → Control source* allows Modbus-RTU
+* **Pressure**: Pfeiffer TPG 362, Balzers MaxiGauge (TPG 256 A) and MKS PR4000B or PR4000B-S. One of each can be connected at the
   same time, and all pressures are shown and saved in mbar. The app only reads them: it **never changes a setting
   in a gauge controller**
 * **Gas (Pirani)** converts the reading of a TPR or PCR gauge, in the app only, with Pfeiffer's factors. They are
@@ -248,9 +248,12 @@ These are the settings the app uses. No instrument uses flow control.
 * "Fixed" settings must be set the same way in the instrument
 * The TPG 362 has no RS-232 port. Its protocol setting must be the mnemonic one, not "Pfeiffer Vacuum protocol".
   On USB, Windows may need the FTDI virtual COM port driver
-* PR4000B: users report both straight and null-modem cables, depending on the adapter. If it does not answer, try the other one
-* The cito, MaxiGauge and PR4000B settings come from open-source drivers, the TPG 362 ones also from search extracts of
-  its manual. Check them against the settings shown on the instrument
+* Cable: the cito needs a straight RS-232 cable. The MaxiGauge and the PR4000B need a crossed (null-modem) one
+* cito: these are its default settings. If it does not answer, compare with *Device → RS232* on the generator. Another
+  page of its manual says no parity
+* PR4000B: baud rate and parity are set in its *Baud Rate and Parity* menu, and `IFACE` must be `RS232`. The app reads
+  both the PR4000B-S (one channel, checked with its manual) and the PR4000B (two channels, from an open-source driver)
+* MaxiGauge: up to 19200 baud
 
 ---
 

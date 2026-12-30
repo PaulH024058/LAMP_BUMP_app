@@ -1,7 +1,7 @@
 // Pressure gauge controllers. Everything here only reads: no setting is ever written.
 // Each controller is polled on its own port, so it does not slow the RF and magnet cycle.
-// Protocols: Pfeiffer BG 5510 (TPG 36x) and BG 805 186 (TPG 256 A), and the open-source
-// drivers labmcp-pfeiffer-tpg, ferroDAC and MSL-Equipment (MKS PR4000B).
+// Protocols: manuals Pfeiffer BG 5510 (TPG 36x), Pfeiffer BG 805 186 (TPG 256 A) and MKS
+// Y-1954001 (PR4000B-S); the open-source driver MSL-Equipment for the two-channel PR4000B.
 
 import { mono, sleep } from "./timers.js";
 import { parseNumber } from "./devices.js";
@@ -179,7 +179,12 @@ export class PfeifferGauge extends GaugeController {
   }
 }
 
-/** MKS PR4000B: ASCII commands and replies ended by CR; errors start with "#". */
+/**
+ * MKS PR4000B-S (one channel) and PR4000B (two channels), told apart when connecting.
+ * Commands and replies end with CR. The two models have nothing else in common:
+ * - PR4000B-S: one-letter commands, replies in ASCII or in a "special binary format"
+ * - PR4000B: commands like ?AV1, errors that start with "#"
+ */
 export class MksGauge extends GaugeController {
   static REPLY_TIMEOUT_MS = 500;
   // Unit codes to mbar. The other codes (flow, volts...) are not pressures.
@@ -193,7 +198,54 @@ export class MksGauge extends GaugeController {
     return line;
   }
 
+  async _start() {
+    // Read sensor type: a digit from a PR4000B-S, a syntax error from a PR4000B
+    this.single = /^\d$/.test(await this._ask("r"));
+  }
+
+  /** Number in the special binary format: a float cut in pieces of 6 bits, two bytes at a time. */
+  static decodeFloat(text) {
+    const c = [...text].map((x) => x.charCodeAt(0) & 0x3f);
+    if (c.length !== 8) return NaN;
+    const pair = (i) => [((c[i] & 3) << 6) | c[i + 1], (((c[i] >> 2) & 3) << 6) | c[i + 2]];
+    return new DataView(Uint8Array.from([...pair(0), ...pair(4)]).buffer).getFloat32(0);
+  }
+
+  _number(text) {
+    if (this.binary) return MksGauge.decodeFloat(text);
+    return /^[+-]?\d+(\.\d*)?(E[+-]?\d+)?$/i.test(text) ? Number(text) : NaN;
+  }
+
+  async _refreshSingle() {
+    const pressure = await this._ask("r") === "0";
+    const unit = await this._ask("c"); // digits in ASCII, one character "@" + code in binary
+    this.binary = !/^\d+$/.test(unit);
+    const code = this.binary ? unit.charCodeAt(0) & 0x3f : Number(unit);
+    if ((this.binary && unit.length !== 1) || !(this._number(await this._ask("b")) > 0)) { // range, as a check
+      throw new Error("the controller's answer was not understood");
+    }
+    this._setChannels([{ n: 1, toMbar: pressure ? MksGauge.UNITS[code] ?? NaN : NaN }]);
+  }
+
+  async _pollSingle() {
+    const [ch] = this.channels;
+    if (Number.isNaN(ch.toMbar)) {
+      this._set(ch, NaN, "Set SENSOR to PRES and a pressure unit in the controller");
+      return;
+    }
+    // "!" is the only way to read the value. It also takes an ON/OFF state for the valve
+    // output: read it first and give the same one back, so that nothing changes.
+    const on = await this._ask("a");
+    if (!/^[01]$/.test(on)) throw new Error("the controller's answer was not understood");
+    const r = await this._ask(on === "1" ? "!b" : "!`"); // 0x60: send the value; 0x62: same, with ON
+    const overflow = r.charCodeAt(0) & 0x10 && (await this._ask("'")).charCodeAt(0) & 0x03;
+    const v = this._number(r.slice(1));
+    if (overflow) this._set(ch, NaN, "Out of range");
+    else if (!Number.isNaN(v)) this._set(ch, v * ch.toMbar, "");
+  }
+
   async _refresh() {
+    if (this.single) return this._refreshSingle();
     const list = [];
     for (const n of [1, 2]) {
       const m = /^[\d.+-]+\s*,\s*(\d+)$/.exec(await this._ask(`?RG${n}`)); // "1000.000,4": range, unit
@@ -204,6 +256,7 @@ export class MksGauge extends GaugeController {
   }
 
   async _poll() {
+    if (this.single) return this._pollSingle();
     for (const ch of this.channels) {
       let r = await this._ask(`${this.prefix ?? "?"}AV${ch.n}`);
       if (r.startsWith("#E010") && this.prefix === undefined) { // both forms are documented

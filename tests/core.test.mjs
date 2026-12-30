@@ -7,8 +7,8 @@ import { SimRF, SimCito, SimB3T, SimBump } from "../web/js/sim.js";
 import { uploadSketch } from "../web/js/uploader.js";
 import { FIRMWARE } from "../web/js/bump-firmware.js";
 import { ByteLink } from "../web/js/links.js";
-import { correctForGas, formatPressure, GAUGES } from "../web/js/gauges.js";
-import { SimPfeiffer, SimMks } from "../web/js/sim.js";
+import { correctForGas, formatPressure, GAUGES, MksGauge } from "../web/js/gauges.js";
+import { SimPfeiffer, SimMks, SimMks2 } from "../web/js/sim.js";
 import { sleep } from "../web/js/timers.js";
 import { toCsv, fromCsv, COLUMNS } from "../web/js/csv.js";
 
@@ -565,7 +565,7 @@ test("pressure: three controllers at once, mbar, conversion in the app, no setti
   m.addEventListener("history", (e) => history.push(e.detail.text));
   const tpg = await connectGauge(m, "TPG", new SimPfeiffer());
   const maxi = await connectGauge(m, "MAXI", new SimPfeiffer(true));
-  const mks = await connectGauge(m, "MKS", new SimMks());
+  const mks = await connectGauge(m, "MKS", new SimMks2());
   m.send({ kind: "start_recording" });
   m.send({ kind: "set_gas", key: "TPG1", gas: "Ar" });
   m.send({ kind: "set_gas", key: "TPG2", gas: "Ar" }); // PKR: not a plain Pirani
@@ -580,7 +580,7 @@ test("pressure: three controllers at once, mbar, conversion in the app, no setti
   assert.match(pressures[5].status, /Not set to a pressure unit/);
   assert.ok(history.includes("TPG 362 ch. 1 gas: Argon (x1.7 below 1 mbar)"));
 
-  const allowed = { TPG: /^(TID|UNI|GAS|COR|PRX)$/, MAXI: /^(TID|UNI|CA\d|PR\d)$/, MKS: /^\?(RG|AV)\d$/ };
+  const allowed = { TPG: /^(TID|UNI|GAS|COR|PRX)$/, MAXI: /^(TID|UNI|CA\d|PR\d)$/, MKS: /^(r|\?(RG|AV)\d)$/ };
   for (const [type, link] of Object.entries({ TPG: tpg, MAXI: maxi, MKS: mks })) {
     assert.ok(link.log.length > 3 && link.log.every((c) => allowed[type].test(c)), type);
   }
@@ -673,3 +673,40 @@ test("RF state: follows commands, power switched on elsewhere, and a disconnect"
   await until(() => !m.rf);
   assert.deepEqual(states, [true, false, true, false]);
 }));
+
+test("PR4000B-S: ASCII and binary replies, valve state kept, only reading commands", async () => {
+  for (const binary of [false, true]) for (const on of [0, 1]) {
+    await withManager({}, async (m) => {
+      const mks = new SimMks();
+      Object.assign(mks.state, { binary, on, v: 0.123, unit: 6 });
+      await connectGauge(m, "MKS", mks);
+      const last = () => m.telemetry.at(-1);
+      close(last().row.p_MKS1_mbar, 0.00123); // Pa
+      assert.equal(last().pressures.length, 1);
+      mks.state.overflow = true;
+      await until(() => last().pressures[0].status === "Out of range");
+      assert.equal(mks.state.on, on);
+      assert.ok(mks.log.every((c) => /^([abcr']|![`b])$/.test(c)), String(mks.log));
+    });
+  }
+});
+
+test("PR4000B-S: never asked for its value when it is not set to a pressure sensor", () => withManager({}, async (m) => {
+  const mks = new SimMks();
+  mks.state.sensor = 1; // flow
+  await connectGauge(m, "MKS", mks);
+  assert.match(m.telemetry.at(-1).pressures[0].status, /SENSOR to PRES/);
+  assert.ok(!mks.log.some((c) => c.startsWith("!")));
+}));
+
+test("PR4000B-S: the binary float format of the manual", () => {
+  // 1.0 = 3F 80 00 00: head carries bits 7 and 6 of 3F (00) and of 80 (10)
+  assert.equal(MksGauge.decodeFloat("\x48\x7f\x40\x40\x40\x40\x40\x40"), 1);
+  assert.equal(MksGauge.decodeFloat("\x48\x7f\x40\x00\x40\x40\x40\x00"), 1); // unused bytes sent as 0
+});
+
+test("cito: the example messages of the manual", () => {
+  const { ADDR, PARAM } = CitoGenerator;
+  assert.deepEqual([ADDR, 0x42, PARAM.RF >> 8, PARAM.RF & 255], [0x0a, 0x42, 0x03, 0xe9]);
+  assert.deepEqual([ADDR, 0x41, PARAM.FORWARD_MW >> 8, PARAM.FORWARD_MW & 255], [0x0a, 0x41, 0x1f, 0x55]);
+});

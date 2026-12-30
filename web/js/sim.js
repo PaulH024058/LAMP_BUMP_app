@@ -79,8 +79,8 @@ export class SimCito extends SimLink {
     const answer = (...body) => this.reply(CitoGenerator.frame([f[0], ...body]));
     if (f[1] === 0x42) {
       const value = f.slice(4, 8).reduce((n, b) => n * 256 + b, 0);
-      if (!(param in this.params)) return answer(0xc2, 0x01);
-      if (param === 1206 && value > CitoGenerator.MAX_W * 1000) return answer(0xc2, 0x0b);
+      if (!(param in this.params)) return answer(0xc2, 0x02);
+      if (param === 1206 && value > CitoGenerator.MAX_W * 1000) return answer(0xc2, 0x03);
       this.params[param] = value;
       return this.reply(f);
     }
@@ -89,8 +89,8 @@ export class SimCito extends SimLink {
       return answer(0x41, name.length, ...name);
     }
     const fwd = this.params[1001] ? this.params[1206] : 0;
-    const v = { 8021: fwd, 8022: Math.round(fwd * 0.03), ...this.params }[param];
-    if (v === undefined) return answer(0xc1, 0x01);
+    const v = { 15: 600, 16: 60000, 8021: fwd, 8022: Math.round(fwd * 0.03), ...this.params }[param];
+    if (v === undefined) return answer(0xc1, 0x02);
     return answer(0x41, 4, (v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
   }
 }
@@ -140,7 +140,41 @@ export class SimPfeiffer extends SimLink {
   }
 }
 
+/** MKS PR4000B-S. */
 export class SimMks extends SimLink {
+  constructor() {
+    super();
+    this.state = { sensor: 0, unit: 4, range: 1, v: 0.05, on: 0, overflow: false, binary: false };
+    this.partial = "";
+  }
+
+  number(v) {
+    if (!this.state.binary) return `${v < 0 ? "-" : "+"}${Math.abs(v).toFixed(5)}`;
+    const b = new Uint8Array(new Float32Array([v]).buffer).reverse(); // most significant first
+    const pair = (x, y) => [((y >> 6) << 2) | (x >> 6), x & 0x3f, y & 0x3f, 0];
+    return String.fromCharCode(...[...pair(b[0], b[1]), ...pair(b[2], b[3])].map((x) => x | 0x40));
+  }
+
+  receive(bytes) {
+    this.partial += String.fromCharCode(...bytes);
+    const parts = this.partial.split("\r");
+    this.partial = parts.pop();
+    for (const cmd of parts) {
+      this.log.push(cmd);
+      const s = this.state;
+      let text = { r: String(s.sensor), c: s.binary ? String.fromCharCode(0x40 | s.unit) : String(s.unit).padStart(3, "0"),
+        b: this.number(s.range), a: String(s.on), "'": s.overflow ? "B" : "@" }[cmd] ?? "";
+      if (cmd[0] === "!") {
+        s.on = (cmd.charCodeAt(1) >> 1) & 1;
+        text = String.fromCharCode(0x40 | (s.overflow ? 0x10 : 0) | (s.on ? 0x08 : 0)) + this.number(s.v + noise(0.0002));
+      }
+      this.reply([...`${text}\r`].map((c) => c.charCodeAt(0)));
+    }
+  }
+}
+
+/** MKS PR4000B with two channels. */
+export class SimMks2 extends SimLink {
   constructor() {
     super();
     this.state = { unit: [4, 12], v: [0.05, 0] };
