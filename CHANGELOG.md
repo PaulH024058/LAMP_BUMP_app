@@ -32,6 +32,9 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 ### Added
+- Web version: pressure from a Pfeiffer TPG 362, a Balzers MaxiGauge and an MKS PR4000B, with a gas conversion for
+  Pirani gauges done in the app only, a logarithmic plot and CSV columns
+- README: serial settings of every instrument
 - Web version: control of a 60 MHz Comet cito RF generator (not yet checked on the real one)
 - Web version: "Upload sketch" writes the BUMP sketch to an Arduino Uno R3
 - Web version: explains why no BUMP voltage arrives

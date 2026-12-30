@@ -2,6 +2,8 @@
 // One file: color tells the curves of a panel apart. Several files: color is the file,
 // and the second curve of a panel is dashed.
 
+import { PRESSURE_CHANNELS, formatPressure } from "./gauges.js";
+
 const M = { left: 62, right: 14, bottom: 40, gap: 34 };
 const STRIP = 18; // height of the file legend and of the event strip
 export const PANELS = [
@@ -22,9 +24,16 @@ export const PANELS = [
     { key: "I2_A", label: "R2 measured", color: "--series-2" },
   ] },
   { title: "Magnetic field [T]", digits: 4, series: [{ key: "B_T", label: "B", color: "--series-3" }] },
+  // Color is the channel, dashes are the controller
+  { title: "Pressure [mbar]", log: true, series: PRESSURE_CHANNELS.map(({ type, key, channel, short }) => ({
+    key: `p_${key}_mbar`, label: short, color: channel <= 5 ? `--series-${channel}` : "--text",
+    dash: { TPG: [], MAXI: [6, 4], MKS: [2, 3] }[type],
+  })) },
 ];
+const PRESSURES = PANELS.at(-1).series;
 export const MAX_COMPARE = 4;
 const DASH = [6, 4];
+const COMPARE_DASHES = [[], DASH, [2, 3], [10, 3, 2, 3]];
 
 function ticks(lo, hi, n) {
   const raw = (hi - lo) / n;
@@ -37,6 +46,26 @@ function ticks(lo, hi, n) {
   }
   return out;
 }
+
+/** Ticks of a log axis; lo and hi are powers of ten. */
+function logTicks(lo, hi, n) {
+  const every = Math.max(1, Math.ceil((hi - lo) / n));
+  const out = [];
+  for (let e = Math.floor(lo); e <= hi; e++) {
+    if (e % every) continue;
+    for (const k of hi - lo < 1.5 ? [1, 2, 5] : [1]) {
+      const v = Math.log10(k) + e;
+      if (v >= lo && v <= hi) out.push({ v, text: `${k}e${e}` });
+    }
+  }
+  return out;
+}
+
+/** A value to draw, NaN if there is none. A log axis has no place for zero or less. */
+const valueOf = (row, key, log) => {
+  const v = row?.[key] ?? NaN;
+  return log && !(v > 0) ? NaN : v;
+};
 
 /** Text cut to a width in pixels. */
 function fit(c, text, width) {
@@ -71,7 +100,8 @@ export class LivePlot {
     this.tooltip = tooltip;
     this.main = { name: "", rows: [], events: [] };
     this.compare = []; // [{ name, rows }]
-    this.shown = new Set(["Vdc_V", "RFpeak_V", "B_T"]);
+    this.shown = new Set(["Vdc_V", "RFpeak_V", "B_T", ...PRESSURES.map((s) => s.key)]);
+    this.scanned = new WeakMap(); // rows -> pressure columns seen so far
     this.showEvents = true;
     this.view = null; // [t0, t1] when zoomed, null to follow the data
     this.hoverX = null;
@@ -118,9 +148,24 @@ export class LivePlot {
     this.resetView();
   }
 
+  /** Pressure columns that have data: the others are not offered. */
+  pressures() {
+    const all = new Set();
+    for (const { rows } of this.files()) {
+      let s = this.scanned.get(rows);
+      if (!s) this.scanned.set(rows, s = { n: 0, keys: new Set() });
+      for (; s.n < rows.length; s.n++) {
+        for (const { key } of PRESSURES) if (rows[s.n][key] > 0) s.keys.add(key);
+      }
+      for (const k of s.keys) all.add(k);
+    }
+    return all;
+  }
+
   panels() {
+    const pressures = this.pressures();
     return PANELS
-      .map((p) => ({ ...p, series: p.series.filter((s) => this.shown.has(s.key)) }))
+      .map((p) => ({ ...p, series: p.series.filter((s) => this.shown.has(s.key) && (!p.log || pressures.has(s.key))) }))
       .filter((p) => p.series.length);
   }
 
@@ -197,18 +242,23 @@ export class LivePlot {
       files.forEach(({ rows }, n) => {
         for (let i = spans[n][0]; i < spans[n][1]; i++) {
           for (const s of p.series) {
-            const v = rows[i][s.key];
+            const v = valueOf(rows[i], s.key, p.log);
             if (v < lo) lo = v;
             if (v > hi) hi = v;
           }
         }
       });
-      if (lo > hi) [lo, hi] = [0, 1];
+      if (lo > hi) [lo, hi] = p.log ? [1e-3, 1] : [0, 1];
+      if (p.log) {
+        [lo, hi] = [Math.log10(lo), Math.log10(hi)];
+        if (hi - lo < 0.5) [lo, hi] = [lo - 0.25, hi + 0.25];
+      }
       const pad = (hi - lo) * 0.06 || Math.abs(hi) * 0.05 || 0.5;
       lo -= pad;
       hi += pad;
       const bottom = top + h; // fixed here: top moves on, and hover() uses Y later
-      const Y = (v) => bottom - ((v - lo) / (hi - lo)) * h;
+      const Yaxis = (v) => bottom - ((v - lo) / (hi - lo)) * h;
+      const Y = p.log ? (v) => Yaxis(Math.log10(v)) : Yaxis;
 
       c.lineWidth = 1;
       c.strokeStyle = color("--grid");
@@ -217,8 +267,8 @@ export class LivePlot {
       c.textAlign = "right";
       c.textBaseline = "middle";
       c.beginPath();
-      for (const k of ticks(lo, hi, Math.max(2, h / 48))) {
-        const y = Math.round(Y(k.v)) + 0.5;
+      for (const k of (p.log ? logTicks : ticks)(lo, hi, Math.max(2, h / 48))) {
+        const y = Math.round(Yaxis(k.v)) + 0.5;
         c.moveTo(M.left, y);
         c.lineTo(W - M.right, y);
         c.fillText(k.text, M.left - 8, y);
@@ -236,7 +286,7 @@ export class LivePlot {
       c.fillStyle = color("--text");
       c.font = font(12, 600);
       c.fillText(p.title, M.left, top - 9);
-      const dash = (s) => (comparing && PANELS.some((q) => q.series[1]?.key === s.key) ? DASH : []);
+      const dash = (s) => (p.log ? (comparing ? COMPARE_DASHES[p.series.indexOf(s) % COMPARE_DASHES.length] : s.dash) : comparing && PANELS.some((q) => q.series[1]?.key === s.key) ? DASH : []);
       {
         let lx = M.left + c.measureText(p.title).width + 18;
         c.font = font(12);
@@ -264,7 +314,7 @@ export class LivePlot {
       files.forEach((f, n) => {
         for (const s of p.series) {
           c.setLineDash(dash(s));
-          this.line(c, f.rows, s.key, comparing ? fileColor(f) : color(s.color), ...spans[n], X, Y);
+          this.line(c, f.rows, s.key, comparing ? fileColor(f) : color(s.color), ...spans[n], X, Y, p.log);
         }
       });
       c.restore();
@@ -330,7 +380,7 @@ export class LivePlot {
   }
 
   /** Min/max per pixel column, so long recordings stay fast and keep their spikes. */
-  line(c, rows, key, stroke, i0, i1, X, Y) {
+  line(c, rows, key, stroke, i0, i1, X, Y, log) {
     c.strokeStyle = c.fillStyle = stroke;
     c.beginPath();
     let pen = false;
@@ -347,13 +397,13 @@ export class LivePlot {
     };
     const dots = [];
     for (let i = i0; i < i1; i++) {
-      const v = rows[i][key];
+      const v = valueOf(rows[i], key, log);
       if (Number.isNaN(v)) { // a gap in the data is a gap in the line
         flush();
         pen = false;
         continue;
       }
-      const alone = Number.isNaN(rows[i - 1]?.[key] ?? NaN) && Number.isNaN(rows[i + 1]?.[key] ?? NaN);
+      const alone = Number.isNaN(valueOf(rows[i - 1], key, log)) && Number.isNaN(valueOf(rows[i + 1], key, log));
       const px = X(rows[i].elapsed_s);
       if (alone) dots.push([px, Y(v)]);
       if (col && Math.floor(px) === Math.floor(col.x)) {
@@ -397,9 +447,9 @@ export class LivePlot {
       const x = X(row.elapsed_s);
       for (const p of panels) {
         for (const s of p.series) {
-          const v = row[s.key];
-          lines.push(`${s.label}: ${Number.isNaN(v) ? "—" : v.toFixed(p.digits)}`);
-          if (Number.isNaN(v)) continue;
+          const v = row[s.key] ?? NaN;
+          lines.push(`${s.label}: ${Number.isNaN(v) ? "—" : p.log ? formatPressure(v) : v.toFixed(p.digits)}`);
+          if (Number.isNaN(valueOf(row, s.key, p.log))) continue;
           c.beginPath();
           c.arc(x, p.Y(v), 4, 0, 7);
           c.fillStyle = fileColor ? fileColor(f) : color(s.color);

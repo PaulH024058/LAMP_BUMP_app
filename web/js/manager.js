@@ -5,6 +5,8 @@
 import { mono, sleep, after } from "./timers.js";
 import { RFGenerator, CitoGenerator, B3TMagnet, BumpMagnet, decodeB3TStatus } from "./devices.js";
 
+import { makeGauge, correctForGas, GASES, GAUGES, GAS_LIMIT_MBAR } from "./gauges.js";
+
 const COMM_GRACE_S = 2;
 const AUTO_MIN_STEP = 1;
 
@@ -30,6 +32,9 @@ export class DeviceManager extends EventTarget {
     this.magStatus = null; // decoded status of the B3T supply, null if unknown
     this.magAlarms = new Set(); // alarms now active, each reported once
     this.badStatusSeen = false;
+
+    this.gauges = new Map(); // connected pressure controllers by type
+    this.gas = {}; // chosen gas per pressure channel
 
     this.settings = new Map(); // last command of each kind, for the start of a recording
 
@@ -98,6 +103,13 @@ export class DeviceManager extends EventTarget {
         this._cancel((c) => c.kind === "auto_pc_start");
         this._setAuto(false);
         this._event("Auto(Computer) optimizer stopped");
+        return;
+      // Pressure gauges are only read, on their own ports: no need to queue
+      case "connect_gauge": this._guard(cmd, () => this._connectGauge(cmd)); return;
+      case "disconnect_gauge": this._guard(cmd, () => this._disconnectGauge(cmd.type)); return;
+      case "set_gas":
+        this.gas[cmd.key] = cmd.gas;
+        this._noteGas(cmd.key, true);
         return;
       case "start_recording": this._setRecording(true); return;
       case "stop_recording": this._setRecording(false); return;
@@ -312,6 +324,71 @@ export class DeviceManager extends EventTarget {
     this.badStatusSeen = false;
     this._forget("mag.");
     if (!quiet) this._event("Magnet disconnected");
+  }
+
+  async _connectGauge({ type, link, label }) {
+    const { name } = GAUGES[type];
+    await this._disconnectGauge(type, true);
+    const gauge = makeGauge(type, link);
+    link.onLost = () => {
+      if (this.gauges.get(type) !== gauge) return;
+      this._disconnectGauge(type, true);
+      this._event(`Pressure link lost: ${name}`, "error");
+    };
+    try {
+      await gauge.open();
+    } catch (e) {
+      await gauge.close().catch(() => {});
+      this._emit("gaugeConnected", { type, ok: false });
+      this._status(`${name} connect failed: ${e.message}. Check the cable, the port and the serial settings.`, "error");
+      return;
+    }
+    this.gauges.set(type, gauge);
+    this._emit("gaugeConnected", { type, ok: true });
+    const found = gauge.channels.map((c) => `ch. ${c.n}${c.sensor && ` ${c.sensor}`}`).join(", ");
+    this._event(`${name} connected on ${label}: ${found || "no gauge detected"}`);
+    for (const c of gauge.channels) this._noteGas(c.key, false);
+  }
+
+  async _disconnectGauge(type, quiet = false) {
+    const gauge = this.gauges.get(type);
+    this.gauges.delete(type);
+    if (gauge) await gauge.close();
+    this._emit("gaugeConnected", { type, ok: false });
+    this._forget(`gas.${type}`);
+    if (!quiet) this._event(`${GAUGES[type].name} disconnected`);
+  }
+
+  _channel(key) {
+    for (const g of this.gauges.values()) for (const c of g.channels) if (c.key === key) return c;
+    return null;
+  }
+
+  /** Remembers, and if asked reports, how a Pirani channel is converted. */
+  _noteGas(key, report) {
+    const c = this._channel(key);
+    if (!c?.pirani) return;
+    const { label, factor } = GASES[this.gas[key] ?? "N2"];
+    let text = `${c.label} gas: ${label}`;
+    if (c.already) text += `, not converted here because the controller already corrects (${c.already})`;
+    else if (factor !== 1) text += ` (x${factor} below ${GAS_LIMIT_MBAR} mbar)`;
+    if (report) this._event(text, "info", `gas.${key}`);
+    else if (factor !== 1 || c.already) this.settings.set(`gas.${key}`, text);
+  }
+
+  /** Puts the pressures in a telemetry row and returns the details for the display. */
+  _readPressures(row) {
+    const out = [];
+    for (const gauge of this.gauges.values()) {
+      for (const c of gauge.read()) {
+        const gas = c.pirani && !c.already ? this.gas[c.key] ?? "N2" : "N2";
+        const mbar = correctForGas(c.mbar, gas);
+        row[`p_${c.key}_mbar`] = mbar;
+        row[`p_${c.key}_indicated_mbar`] = c.mbar;
+        out.push({ ...c, indicated: c.mbar, mbar });
+      }
+    }
+    return out;
   }
 
   _lost(which, device) {
@@ -551,6 +628,8 @@ export class DeviceManager extends EventTarget {
       }
     }
 
+    const pressures = this._readPressures(t);
+
     // Long command gaps make long cycles; do not call that a lost link.
     const grace = Math.max(COMM_GRACE_S, 2 * this.cycleS);
     const now = mono();
@@ -558,6 +637,8 @@ export class DeviceManager extends EventTarget {
       row: t,
       cycleS: this.cycleS,
       magStatus: this.magStatus,
+      pressures,
+      gaugeOk: Object.fromEntries([...this.gauges].map(([type, g]) => [type, g.ok])),
       // A recording started or restarted during this cycle must not get its data.
       recorded: recording && this.recording && t.t_epoch >= this.t0,
       rfOk: now - this.rfLastOk <= grace,

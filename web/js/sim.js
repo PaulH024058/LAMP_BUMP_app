@@ -95,6 +95,72 @@ export class SimCito extends SimLink {
   }
 }
 
+/** Pfeiffer TPG 362, or MaxiGauge with maxi = true. */
+export class SimPfeiffer extends SimLink {
+  constructor(maxi = false) {
+    super();
+    const n = maxi ? 6 : 2;
+    const fill = (first, rest) => Array.from({ length: n }, (_, i) => first[i] ?? rest);
+    this.state = {
+      ids: fill(maxi ? ["TPR", "PKR"] : ["TPR/PCR", "PKR"], maxi ? "noSen" : "noSe"),
+      p: fill([8e-3, 3e-6], 0), status: fill([0, 0], 5), unit: 0, gas: fill([], 0), cor: fill([], 1),
+    };
+    this.maxi = maxi;
+    this.data = "";
+    this.partial = "";
+  }
+
+  say(s) { this.reply([...s].map((c) => c.charCodeAt(0))); }
+
+  receive(bytes) {
+    for (const b of bytes) {
+      if (b === 3) this.partial = "";
+      else if (b === 5) this.say(`${this.data}\r\n`);
+      else if (b !== 13) this.partial += String.fromCharCode(b);
+      else {
+        const cmd = this.partial;
+        this.partial = "";
+        this.log.push(cmd);
+        const data = this.handle(cmd);
+        this.data = data ?? "0001";
+        this.say(data === undefined ? "\x15\r\n" : "\x06\r\n");
+      }
+    }
+  }
+
+  handle(cmd) {
+    const { ids, p, status, unit, gas, cor } = this.state;
+    const pr = (i) => `${status[i]},${(p[i] * (1 + noise(0.01))).toExponential(4).replace(/e([+-])(\d)$/, "E$10$2")}`;
+    if (cmd === "TID") return ids.join(",");
+    if (cmd === "UNI") return String(unit);
+    const n = Number(cmd[2]) - 1;
+    if (/^PR[1-6]$/.test(cmd) && n < p.length) return pr(n);
+    if (this.maxi) return /^CA[1-6]$/.test(cmd) ? cor[n].toFixed(3) : undefined;
+    return { PRX: () => p.map((_, i) => pr(i)).join(","), GAS: () => gas.join(","), COR: () => cor.map((c) => c.toFixed(2)).join(",") }[cmd]?.();
+  }
+}
+
+export class SimMks extends SimLink {
+  constructor() {
+    super();
+    this.state = { unit: [4, 12], v: [0.05, 0] };
+    this.partial = "";
+  }
+
+  receive(bytes) {
+    this.partial += String.fromCharCode(...bytes);
+    const parts = this.partial.split("\r");
+    this.partial = parts.pop();
+    for (const cmd of parts) {
+      this.log.push(cmd);
+      const m = /^\?(RG|AV)([12])$/.exec(cmd);
+      const i = m ? Number(m[2]) - 1 : 0;
+      const text = !m ? "#E010" : m[1] === "RG" ? `1.000,${this.state.unit[i]}` : String(this.state.v[i] === null ? "#E002" : (this.state.v[i] + noise(0.0002)).toFixed(5));
+      this.reply([...`${text}\r`].map((c) => c.charCodeAt(0)));
+    }
+  }
+}
+
 export class SimB3T extends SimLink {
   constructor() {
     super();
@@ -174,4 +240,6 @@ export class SimBump extends SimLink {
   }
 }
 
-export const simLink = (type) => new { RF: SimRF, CITO: SimCito, B3T: SimB3T, BUMP: SimBump }[type]();
+export const simLink = (type) => new {
+  TPG: SimPfeiffer, MAXI: SimPfeiffer.bind(null, true), MKS: SimMks,
+  RF: SimRF, CITO: SimCito, B3T: SimB3T, BUMP: SimBump }[type]();

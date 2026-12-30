@@ -66,6 +66,17 @@
       </div>
     </fieldset>
 
+    <section>
+      <h2>Pressure <span id="led-gauge" class="led">No comm</span></h2>
+      <div class="row"><label class="grow" for="gauge-mode">Controller</label><select id="gauge-mode"><option value="TPG">Pfeiffer TPG 362</option><option value="MAXI">Balzers MaxiGauge</option><option value="MKS">MKS PR4000B</option></select></div>
+      <div class="row"><span class="grow port" id="gauge-port">No port chosen</span><button id="btn-gauge-port">Choose port…</button></div>
+      <div class="row"><label class="grow" for="gauge-baud">Baud rate</label><select id="gauge-baud"><option>1200</option><option>2400</option><option>4800</option><option selected>9600</option><option>19200</option><option>38400</option><option>57600</option><option>115200</option></select></div>
+      <div class="row" id="gauge-parity-row"><label class="grow" for="gauge-parity">Parity</label><select id="gauge-parity"><option value="odd">Odd</option><option value="even">Even</option><option value="none">None</option></select></div>
+      <p class="note" id="gauge-note"></p>
+      <div class="row split"><button id="btn-gauge-connect">Connect</button><button id="btn-gauge-disconnect" disabled>Disconnect</button></div>
+      <div id="pressures"></div>
+    </section>
+
     <details>
       <summary>Communication timing</summary>
       <div class="row" title="Minimum time between two telemetry cycles."><label class="grow" for="poll">Poll period [s]</label><input type="number" id="poll" min="0.05" max="10" step="0.05"></div>

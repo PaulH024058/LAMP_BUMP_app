@@ -2,6 +2,7 @@ import { useWorkerTimers } from "./timers.js";
 import { SerialLink } from "./links.js";
 import { SERIAL_OPTIONS, B3TMagnet, CitoGenerator } from "./devices.js";
 import { uploadSketch } from "./uploader.js";
+import { GAUGES, GASES, GAS_LIMIT_MBAR, PRESSURE_CHANNELS, formatPressure } from "./gauges.js";
 import { DeviceManager } from "./manager.js";
 import { simLink } from "./sim.js";
 import { LivePlot, PANELS, MAX_COMPARE } from "./plot.js";
@@ -26,9 +27,12 @@ let unsaved = false;
 let simulatedRows = false;
 let recording = false;
 let store = null;
-const ports = { rf: null, mag: null }; // chosen in this session
-const connected = { rf: false, mag: false };
-const connecting = { rf: false, mag: false };
+// By "rf", "mag" or type of pressure controller
+const ports = {}; // chosen in this session
+const connected = {};
+const connecting = {};
+const DEVICE_NAMES = { rf: "RF generator", mag: "magnet", ...Object.fromEntries(Object.entries(GAUGES).map(([k, g]) => [k, g.name])) };
+const anyOf = (o) => Object.values(o).some(Boolean);
 
 // ---------- messages ----------
 
@@ -127,19 +131,35 @@ function setData(data, name = "") {
   $("sample").value = data.sample;
   $("notes").value = data.notes;
   plot.setMain({ name: name || "Current recording", rows, events });
+  sizePlot();
   $("empty").hidden = plot.files().length > 0;
 }
 const readMeta = () => ({ sample: $("sample").value, notes: $("notes").value });
 
+const GAUGE_NOTES = {
+  TPG: "By USB, or RS-485 with an adapter. This model has no RS-232.",
+  MAXI: "By RS-232.",
+  MKS: "By RS-232. Baud rate and parity must match the controller. No answer? Try a null-modem cable.",
+};
+
 function refresh() {
-  const busy = connected.rf || connected.mag || connecting.rf || connecting.mag;
+  const busy = anyOf(connected) || anyOf(connecting);
   $("sim").disabled = busy || recording;
   for (const w of ["rf", "mag"]) {
-    $(`btn-${w}-connect`).disabled = connected[w] || connecting[w];
+    $(`btn-${w}-connect`).disabled = !!(connected[w] || connecting[w]);
     $(`btn-${w}-disconnect`).disabled = !connected[w];
-    $(`btn-${w}-port`).disabled = connected[w] || connecting[w] || $("sim").checked;
+    $(`btn-${w}-port`).disabled = !!(connected[w] || connecting[w]) || $("sim").checked;
     $(`${w}-port`).textContent = $("sim").checked ? "Simulated" : ports[w] ? portLabel(ports[w]) : "No port chosen";
   }
+  const gauge = $("gauge-mode").value;
+  const gaugeBusy = !!(connected[gauge] || connecting[gauge]);
+  $("btn-gauge-connect").disabled = gaugeBusy;
+  $("btn-gauge-disconnect").disabled = !connected[gauge];
+  $("btn-gauge-port").disabled = gaugeBusy || $("sim").checked;
+  $("gauge-port").textContent = $("sim").checked ? "Simulated" : ports[gauge] ? portLabel(ports[gauge]) : "No port chosen";
+  $("gauge-baud").disabled = $("gauge-parity").disabled = gaugeBusy;
+  $("gauge-parity-row").hidden = gauge !== "MKS";
+  $("gauge-note").textContent = GAUGE_NOTES[gauge];
   $("rf-controls").disabled = !connected.rf;
   $("btn-rf-off").disabled = !connected.rf;
   for (const id of ["rf-mode", "mb-addr", "cito-baud", "cito-parity"]) $(id).disabled = connected.rf || connecting.rf;
@@ -182,10 +202,8 @@ async function choosePort(which) {
     if (e.name === "NotFoundError") return false; // chooser closed
     throw e;
   }
-  const other = which === "rf" ? "mag" : "rf";
-  if (ports[other] === port) {
-    throw new Error(`That port is already chosen for the ${other === "rf" ? "RF generator" : "magnet"}.`);
-  }
+  const other = Object.keys(ports).find((w) => w !== which && ports[w] === port);
+  if (other) throw new Error(`That port is already chosen for the ${DEVICE_NAMES[other]}.`);
   ports[which] = port;
   refresh();
   return true;
@@ -243,6 +261,93 @@ async function connect(which) {
     link: sim ? simLink(type) : new SerialLink(ports[which], serialOptions(type)),
     label: sim ? "simulated port" : portLabel(ports[which]),
   });
+}
+
+// ---------- pressure ----------
+
+for (const { key } of PRESSURE_CHANNELS) {
+  const saved = localStorage.getItem(`gas/${key}`);
+  if (saved in GASES) mgr.gas[key] = saved;
+}
+/** Each controller keeps its own serial settings. */
+function showGaugeSerial() {
+  const type = $("gauge-mode").value;
+  const { serial } = GAUGES[type];
+  $("gauge-baud").value = localStorage.getItem(`gauge/${type}/baud`) ?? serial.baudRate;
+  $("gauge-parity").value = localStorage.getItem(`gauge/${type}/parity`) ?? serial.parity;
+}
+const savedGauge = localStorage.getItem("gauge-mode");
+if (savedGauge in GAUGES) $("gauge-mode").value = savedGauge;
+showGaugeSerial();
+$("gauge-mode").addEventListener("change", () => {
+  localStorage.setItem("gauge-mode", $("gauge-mode").value);
+  showGaugeSerial();
+  led("gauge", false);
+  refresh();
+});
+for (const what of ["baud", "parity"]) {
+  $(`gauge-${what}`).addEventListener("change", () =>
+    localStorage.setItem(`gauge/${$("gauge-mode").value}/${what}`, $(`gauge-${what}`).value));
+}
+on("btn-gauge-port", () => choosePort($("gauge-mode").value));
+on("btn-gauge-connect", async () => {
+  const type = $("gauge-mode").value;
+  const sim = $("sim").checked;
+  const options = { ...GAUGES[type].serial, baudRate: Number($("gauge-baud").value) };
+  if (type === "MKS") options.parity = $("gauge-parity").value;
+  if (!sim && !ports[type] && !(await choosePort(type))) return;
+  connecting[type] = true;
+  refresh();
+  mgr.send({
+    kind: "connect_gauge",
+    type,
+    link: sim ? simLink(type) : new SerialLink(ports[type], options),
+    label: sim ? "simulated port" : portLabel(ports[type]),
+  });
+});
+on("btn-gauge-disconnect", () => mgr.send({ kind: "disconnect_gauge", type: $("gauge-mode").value }));
+
+/** One block per connected channel, all controllers together. */
+const pressureBlocks = new Map();
+function showPressures(list) {
+  for (const [key, b] of pressureBlocks) {
+    if (list.some((c) => c.key === key)) continue;
+    b.el.remove();
+    pressureBlocks.delete(key);
+  }
+  for (const c of list) {
+    if (!pressureBlocks.has(c.key)) pressureBlocks.set(c.key, pressureBlock(c));
+    const b = pressureBlocks.get(c.key);
+    b.name.textContent = c.sensor ? `${c.label} (${c.sensor})` : c.label;
+    b.value.textContent = Number.isNaN(c.mbar) ? c.status || "—" : `${formatPressure(c.mbar)} mbar`;
+    b.gasRow.hidden = !c.pirani || !!c.already;
+    const converted = c.mbar !== c.indicated && !Number.isNaN(c.mbar);
+    const chosen = b.gas.value !== "N2" && !b.gasRow.hidden;
+    b.note.textContent = c.pirani && c.already ? `The controller already corrects (${c.already}), so the app does not.`
+      : converted ? `Controller shows ${formatPressure(c.indicated)} mbar`
+        : chosen && c.indicated >= GAS_LIMIT_MBAR ? `Not converted: the factors are valid only below ${GAS_LIMIT_MBAR} mbar.` : "";
+    b.note.hidden = !b.note.textContent;
+  }
+}
+function pressureBlock({ key }) {
+  const make = (tag, className) => Object.assign(document.createElement(tag), { className });
+  const el = make("div", "pressure");
+  const name = make("div", "note");
+  const value = make("div", "value");
+  const gasRow = make("div", "row");
+  const label = Object.assign(make("label", "grow"), { textContent: "Gas (Pirani)", htmlFor: `gas-${key}` });
+  const gas = Object.assign(document.createElement("select"), { id: `gas-${key}` });
+  for (const [id, g] of Object.entries(GASES)) gas.add(new Option(`${g.label} (×${g.factor})`, id));
+  gas.value = mgr.gas[key] ?? "N2";
+  gas.addEventListener("change", () => {
+    localStorage.setItem(`gas/${key}`, gas.value);
+    mgr.send({ kind: "set_gas", key, gas: gas.value });
+  });
+  const note = make("p", "note");
+  gasRow.append(label, gas);
+  el.append(name, value, gasRow, note);
+  $("pressures").append(el);
+  return { el, name, value, gasRow, gas, note };
 }
 
 on("btn-upload", upload);
@@ -316,6 +421,12 @@ listen("status", ({ text, level }) => log(text, level));
 listen("warning", ({ text }) => alertBanner(text));
 listen("rfConnected", ({ ok }) => setConnected("rf", ok));
 listen("magConnected", ({ ok }) => setConnected("mag", ok));
+listen("gaugeConnected", ({ type, ok }) => {
+  connected[type] = ok;
+  connecting[type] = false;
+  if (!ok && type === $("gauge-mode").value) led("gauge", false);
+  refresh();
+});
 listen("matchMode", ({ mode }) => { $("match-active").textContent = mode; });
 listen("autoPc", ({ on: running }) => {
   $("btn-auto-start").disabled = running;
@@ -342,17 +453,19 @@ listen("history", (event) => {
   storeDo(() => store.add({ event }));
   plot.redraw();
 });
-listen("telemetry", ({ row, cycleS, magStatus, recorded, rfOk, magOk }) => {
+listen("telemetry", ({ row, cycleS, magStatus, pressures, gaugeOk, recorded, rfOk, magOk }) => {
   for (const [key, , digits] of READOUTS) readout[key].textContent = fmt(row[key], digits);
   $("cycle").textContent = cycleS.toFixed(2);
   led("rf", rfOk);
   led("mag", magOk);
+  led("gauge", !!gaugeOk[$("gauge-mode").value]);
   showMagStatus(magStatus);
+  showPressures(pressures);
   if (!recorded) return;
   rows.push(row);
   unsaved = true;
   $("empty").hidden = true;
-  plot.redraw();
+  sizePlot();
   storeDo(() => store.add({ ...row, simulated: simulatedRows }));
 });
 
@@ -498,6 +611,7 @@ $("compare-files").addEventListener("change", () => attempt(async () => {
 on("btn-uncompare", () => showCompare([]));
 function showCompare(files) {
   plot.setCompare(files);
+  sizePlot();
   $("btn-uncompare").hidden = !files.length;
   $("empty").hidden = plot.files().length > 0;
 }
@@ -513,11 +627,12 @@ for (const id of ["sample", "notes"]) {
 // ---------- choice of curves ----------
 
 const saveCurves = () =>
-  localStorage.setItem("curves", JSON.stringify({ shown: [...plot.shown], events: plot.showEvents }));
+  localStorage.setItem("curves", JSON.stringify({ shown: [...plot.shown], events: plot.showEvents, pressure: true }));
 try {
   const c = JSON.parse(localStorage.getItem("curves"));
   if (c) {
-    plot.shown = new Set(c.shown);
+    // A choice saved before pressures existed says nothing about them
+    plot.shown = new Set(c.pressure ? c.shown : [...c.shown, ...[...plot.shown].filter((k) => k.startsWith("p_"))]);
     plot.showEvents = c.events;
   }
 } catch { /* keep the default */ }
@@ -535,17 +650,28 @@ function checkbox(label, checked, onChange) {
   });
   el.append(box, label);
   $("curve-list").append(el);
+  return el;
 }
 function sizePlot() {
-  $("plot").parentElement.style.minHeight = `${Math.max(420, 80 + 165 * plot.panels().length)}px`;
+  const height = `${Math.max(420, 80 + 165 * plot.panels().length)}px`;
+  if ($("plot").parentElement.style.minHeight !== height) $("plot").parentElement.style.minHeight = height;
   plot.redraw();
 }
+const pressureBoxes = [];
+$("curves").addEventListener("toggle", () => {
+  const seen = plot.pressures();
+  for (const [key, el] of pressureBoxes) el.hidden = !seen.has(key);
+  pressureTitle.hidden = !seen.size;
+});
+let pressureTitle;
 for (const p of PANELS) {
   const title = document.createElement("p");
   title.textContent = p.title;
   $("curve-list").append(title);
+  if (p.log) pressureTitle = title;
   for (const s of p.series) {
-    checkbox(s.label, plot.shown.has(s.key), (v) => (v ? plot.shown.add(s.key) : plot.shown.delete(s.key)));
+    const el = checkbox(s.label, plot.shown.has(s.key), (v) => (v ? plot.shown.add(s.key) : plot.shown.delete(s.key)));
+    if (p.log) pressureBoxes.push([s.key, el]);
   }
 }
 $("curve-list").append(document.createElement("hr"));
@@ -559,7 +685,7 @@ on("btn-reset", () => plot.resetView());
 on("btn-png", () => saveFile(`plot_${stamp()}.png`, "image/png", ".png", () => plot.toBlob()));
 
 window.addEventListener("beforeunload", (e) => {
-  if (connected.rf || connected.mag || connecting.mag || recording || unsaved) e.preventDefault();
+  if (anyOf(connected) || connecting.mag || recording || unsaved) e.preventDefault();
 });
 
 // ---------- start ----------

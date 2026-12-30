@@ -181,6 +181,17 @@ It talks to the instruments through the Web Serial API.
   power, forward and reflected power). The cito protocol comes from the open-source
   [InstrumentKit](https://github.com/instrumentkit/InstrumentKit) driver for the cito Plus 1310 and **has not been
   checked on the 60 MHz model**. Baud rate and parity must match those set in the generator
+* **Pressure**: Pfeiffer TPG 362, Balzers MaxiGauge (TPG 256 A) and MKS PR4000B. One of each can be connected at the
+  same time, and all pressures are shown and saved in mbar. The app only reads them: it **never changes a setting
+  in a gauge controller**
+* **Gas (Pirani)** converts the reading of a TPR or PCR gauge, in the app only, with Pfeiffer's factors. They are
+  valid **below 1 mbar**: above that, the value is left as the controller shows it. Combined gauges (PKR) are not
+  converted. If the controller already corrects for a gas, the app says so and does not correct twice. The CSV holds
+  both the converted value (`p_TPG1_mbar`) and the one shown by the controller (`p_TPG1_indicated_mbar`)
+
+  | N2, air, O2, CO | Ar | He | H2 | Ne | Kr | Xe | CO2 | Water vapor | Freon 12 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | 1.7 | 0.8 | 0.5 | 1.4 | 2.4 | 3 | 0.9 | 0.5 | 0.7 |
 * **Upload sketch** (magnet type BUMP) writes the BUMP sketch to an Arduino Uno R3, without the Arduino IDE.
   It holds a compiled copy: after changing the sketch, `web/js/bump-firmware.js` must be updated too
 * If BUMP connects but no voltage arrives, **Messages** says what the Arduino sent instead
@@ -215,6 +226,29 @@ python -m unittest discover tests
 * **Closing the tab does not turn RF off or stop a magnet sweep.** The browser asks for confirmation first, but a crash gives no warning
 * Two identical USB adapters look the same in the port chooser: check the readings before sending commands
 * Recordings are stored in the browser as they run, and offered for recovery after a crash
+
+---
+
+## Serial Settings of the Instruments
+
+These are the settings the app uses. No instrument uses flow control.
+
+| Instrument | Connection | Baud rate | Data bits | Parity | Stop bits | Set in the app |
+| --- | --- | --- | --- | --- | --- | --- |
+| RF generator 13.56 MHz and matchbox | RS-232 | 9600 | 8 | None | 1 | Fixed |
+| RF generator 60 MHz Comet cito | RS-232 | 115200 | 8 | Even | 1 | Baud rate, parity |
+| B3T magnet (Oxford IPS120-10) | RS-232 | 9600 | 8 | None | 2 | Fixed |
+| BUMP probe (Arduino Uno R3) | USB | 115200 | 8 | None | 1 | Fixed |
+| Pfeiffer TPG 362 | USB, or RS-485 with an adapter | 9600 | 8 | None | 1 | Baud rate |
+| Balzers / Pfeiffer MaxiGauge TPG 256 A | RS-232 | 9600 | 8 | None | 1 | Baud rate |
+| MKS PR4000B | RS-232 | 9600 | 7 | Odd | 1 | Baud rate, parity |
+
+* "Fixed" settings must be set the same way in the instrument
+* The TPG 362 has no RS-232 port. Its protocol setting must be the mnemonic one, not "Pfeiffer Vacuum protocol".
+  On USB, Windows may need the FTDI virtual COM port driver
+* PR4000B: users report both straight and null-modem cables, depending on the adapter. If it does not answer, try the other one
+* The cito, MaxiGauge and PR4000B settings come from open-source drivers, the TPG 362 ones also from search extracts of
+  its manual. Check them against the settings shown on the instrument
 
 ---
 

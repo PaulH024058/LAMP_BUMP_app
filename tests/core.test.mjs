@@ -7,6 +7,8 @@ import { SimRF, SimCito, SimB3T, SimBump } from "../web/js/sim.js";
 import { uploadSketch } from "../web/js/uploader.js";
 import { FIRMWARE } from "../web/js/bump-firmware.js";
 import { ByteLink } from "../web/js/links.js";
+import { correctForGas, formatPressure, GAUGES } from "../web/js/gauges.js";
+import { SimPfeiffer, SimMks } from "../web/js/sim.js";
 import { sleep } from "../web/js/timers.js";
 import { toCsv, fromCsv, COLUMNS } from "../web/js/csv.js";
 
@@ -31,6 +33,7 @@ async function withManager(opts, fn) {
     await loop;
     await m._disconnectRf(true);
     await m._disconnectMag(true);
+    for (const type of [...m.gauges.keys()]) await m._disconnectGauge(type, true);
   }
 }
 const connectRf = async (m, link = new SimRF()) => {
@@ -539,4 +542,99 @@ test("sketch upload: another chip is left untouched, a bad write is reported", a
   assert.ok(!mega.log.includes(0x64));
   await assert.rejects(uploadSketch((b) => new FakeUno(uno({ bad: true }), b)), /read back/);
   await assert.rejects(uploadSketch((b) => new FakeUno(uno({ baud: 1 }), b)), /did not answer/);
+});
+
+const connectGauge = async (m, type, link) => {
+  m.send({ kind: "connect_gauge", type, link, label: "sim" });
+  await until(() => m.gauges.has(type));
+  await until(() => m.telemetry.at(-1)?.gaugeOk[type]);
+  return link;
+};
+const close = (a, b) => assert.ok(Math.abs(a / b - 1) < 0.03, `${a} is not about ${b}`);
+
+test("gas conversion: only below 1 mbar", () => {
+  assert.equal(correctForGas(0.5, "Ar"), 0.85);
+  assert.equal(correctForGas(1, "Ar"), 1);
+  assert.equal(correctForGas(1000, "He"), 1000);
+  assert.ok(Number.isNaN(correctForGas(NaN, "Ar")));
+  assert.deepEqual([0.00123, 12.3, NaN, undefined, -0.002].map(formatPressure), ["1.23e-3", "12.30", "—", "—", "-2.00e-3"]);
+});
+
+test("pressure: three controllers at once, mbar, conversion in the app, no setting ever written", () => withManager({}, async (m) => {
+  const history = [];
+  m.addEventListener("history", (e) => history.push(e.detail.text));
+  const tpg = await connectGauge(m, "TPG", new SimPfeiffer());
+  const maxi = await connectGauge(m, "MAXI", new SimPfeiffer(true));
+  const mks = await connectGauge(m, "MKS", new SimMks());
+  m.send({ kind: "start_recording" });
+  m.send({ kind: "set_gas", key: "TPG1", gas: "Ar" });
+  m.send({ kind: "set_gas", key: "TPG2", gas: "Ar" }); // PKR: not a plain Pirani
+  await until(() => m.telemetry.at(-1).row.p_TPG1_mbar > 0.012);
+  const { row, pressures } = m.telemetry.at(-1);
+  close(row.p_TPG1_indicated_mbar, 8e-3);
+  assert.equal(row.p_TPG1_mbar, row.p_TPG1_indicated_mbar * 1.7);
+  assert.equal(row.p_TPG2_mbar, row.p_TPG2_indicated_mbar);
+  close(row.p_MAXI2_mbar, 3e-6);
+  close(row.p_MKS1_mbar, 0.05 * 1.333224);
+  assert.deepEqual(pressures.map((p) => p.key), ["TPG1", "TPG2", "MAXI1", "MAXI2", "MKS1", "MKS2"]);
+  assert.match(pressures[5].status, /Not set to a pressure unit/);
+  assert.ok(history.includes("TPG 362 ch. 1 gas: Argon (x1.7 below 1 mbar)"));
+
+  const allowed = { TPG: /^(TID|UNI|GAS|COR|PRX)$/, MAXI: /^(TID|UNI|CA\d|PR\d)$/, MKS: /^\?(RG|AV)\d$/ };
+  for (const [type, link] of Object.entries({ TPG: tpg, MAXI: maxi, MKS: mks })) {
+    assert.ok(link.log.length > 3 && link.log.every((c) => allowed[type].test(c)), type);
+  }
+}));
+
+test("pressure: units, gauge errors, and a correction already made by the controller", () => withManager({}, async (m) => {
+  const tpg = new SimPfeiffer();
+  Object.assign(tpg.state, { ids: ["TPR/PCR", "TPR/PCR"], unit: 2, p: [2, 2], gas: [1, 7], cor: [1, 1.5] });
+  await connectGauge(m, "TPG", tpg);
+  for (const key of ["TPG1", "TPG2"]) m.send({ kind: "set_gas", key, gas: "He" });
+  await until(() => m.telemetry.length > 3);
+  const last = () => m.telemetry.at(-1);
+  close(last().row.p_TPG1_mbar, 0.02); // Pa, not converted a second time
+  close(last().row.p_TPG2_mbar, 0.02);
+  assert.deepEqual(last().pressures.map((p) => p.already), ["Argon", "factor 1.5"]);
+  assert.ok(m.messages.some((t) => t.includes("already corrects (Argon)")));
+  tpg.state.status = [1, 4];
+  await until(() => last().pressures[0].status === "Underrange");
+  assert.equal(last().pressures[1].status, "Sensor off");
+  assert.ok(Number.isNaN(last().row.p_TPG1_mbar));
+
+  const maxi = new SimPfeiffer(true);
+  maxi.state.cor[0] = 1.7;
+  await connectGauge(m, "MAXI", maxi);
+  assert.equal(last().pressures.find((p) => p.key === "MAXI1").already, "factor 1.7");
+}));
+
+test("pressure: power-up stream and echo are skipped, a silent controller is reported and its values expire", () => withManager({}, async (m) => {
+  const tpg = new SimPfeiffer();
+  const receive = tpg.receive.bind(tpg);
+  tpg.receive = (b) => { // RS-485 adapter that echoes, after a line of the power-up stream
+    tpg._push([...`0,1.0000E+00\r\n`].map((c) => c.charCodeAt(0)).concat(b));
+    receive(b);
+  };
+  // the stream stops at the first byte
+  tpg.receive = ((f) => (b) => (b[0] === 5 ? receive(b) : f(b)))(tpg.receive);
+  await connectGauge(m, "TPG", tpg);
+  close(m.telemetry.at(-1).row.p_TPG1_mbar, 8e-3);
+  tpg.receive = () => {};
+  await until(() => !m.telemetry.at(-1).gaugeOk.TPG);
+  assert.equal(m.telemetry.at(-1).pressures[0].status, "No answer");
+
+  const silent = new SimMks();
+  silent.receive = () => {};
+  m.send({ kind: "connect_gauge", type: "MKS", link: silent, label: "sim" });
+  await until(() => m.messages.some((t) => /PR4000B connect failed.*did not answer/.test(t)));
+  assert.ok(!m.gauges.has("MKS"));
+}));
+
+test("CSV: pressure columns only when there is a gauge, and kept when the file is saved again", () => {
+  const r = { ...makeRow(0.5), p_TPG1_mbar: 1.7e-7, p_TPG1_indicated_mbar: 1e-7 };
+  const data = { rows: [r, { ...r, elapsed_s: 1, p_TPG1_mbar: NaN }], events: [], sample: "", notes: "" };
+  assert.deepEqual(fromCsv(toCsv(data)), data);
+  assert.ok(!toCsv({ rows: [makeRow(0)] }).includes("p_"));
+  assert.match(toCsv({ rows: [makeRow(0), r] }).split("\r\n")[1], /,nan,nan,,,$/);
+  assert.equal(GAUGES.MKS.serial.dataBits, 7);
 });

@@ -80,6 +80,10 @@ textarea { resize: vertical; }
 #tooltip { position: absolute; padding: 6px 9px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; white-space: pre; pointer-events: none; font-variant-numeric: tabular-nums; }
 #empty { position: absolute; inset: 40% 0 auto 0; margin: 0; text-align: center; color: var(--text-2); pointer-events: none; }
 
+.pressure { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.pressure .value { font-size: 20px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pressure .note { margin-top: 2px; }
+
 .status { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 0; }
 .status dt { color: var(--text-2); }
 .status dd { margin: 0; text-align: right; }
