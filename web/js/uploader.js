@@ -25,27 +25,28 @@ export class Uploader {
     await this.link.write([...bytes, STK.EOP]);
     const r = await this.link.readBytes(replyLength + 2, timeoutMs);
     if (r.length !== replyLength + 2 || r[0] !== STK.IN_SYNC || r.at(-1) !== STK.OK) {
-      throw new Error("The Arduino stopped answering during the upload.");
+      throw Object.assign(new Error("The Arduino stopped answering during the upload."), { retry: true });
     }
     return r.slice(1, -1);
   }
 
-  /** Resets the board, then catches its bootloader, which listens for under a second. */
+  /**
+   * Resets the board, then catches its bootloader. The Uno first blinks its LED for about
+   * 0.4 s and can hold only 3 bytes meanwhile, so just one request is sent per reset:
+   * the rest of a second one would be lost and its first half would spoil the next command.
+   */
   async sync() {
-    for (let reset = 0; reset < 3; reset++) {
+    for (const delay of [150, 300, 500, 700]) {
       await this.link.setSignals({ dataTerminalReady: false, requestToSend: false });
       await sleep(250);
       await this.link.setSignals({ dataTerminalReady: true, requestToSend: true });
-      await sleep(100);
-      for (let i = 0; i < 6; i++) {
-        this.link.flush();
-        try {
-          await this._command([STK.GET_SYNC], 0, 150);
-          await sleep(50); // let late answers to earlier attempts arrive
-          this.link.flush();
-          return;
-        } catch { /* try again */ }
-      }
+      await sleep(delay);
+      this.link.flush();
+      try {
+        await this._command([STK.GET_SYNC], 0, 700);
+        await this._command([STK.GET_SYNC], 0, 300); // in step for certain
+        return;
+      } catch { /* reset and try again */ }
     }
     throw new Error("The Arduino bootloader did not answer.");
   }
@@ -92,10 +93,16 @@ export async function uploadSketch(makeLink, onProgress) {
     try {
       await link.open();
       const uploader = new Uploader(link, onProgress);
-      await uploader.sync();
-      synced = true;
-      await uploader.write();
-      return;
+      for (let attempt = 1; ; attempt++) {
+        await uploader.sync();
+        synced = true;
+        try {
+          await uploader.write();
+          return;
+        } catch (e) {
+          if (!e.retry || attempt === 3) throw e; // starting again is safe: the bootloader stays
+        }
+      }
     } catch (e) {
       if (synced) throw e; // the speed was right: another one would only hide the reason
       error = e;

@@ -516,6 +516,23 @@ test("sketch upload: written and checked, also with the older bootloader speed",
   }
 });
 
+test("sketch upload: one request per reset until answered, restarts after a lost reply", async () => {
+  const board = uno();
+  let resets = 0;
+  let unanswered = 0;
+  class Slow extends FakeUno {
+    async setSignals(s) { if (s.dataTerminalReady) { resets++; unanswered = 0; } }
+    async write(b) {
+      if (resets === 1) assert.equal(++unanswered, 1); // still blinking: stays silent
+      else if (resets === 2 && b[0] === 0x64) return; // reply lost
+      else await super.write(b);
+    }
+  }
+  await uploadSketch((b) => new Slow(board, b));
+  assert.equal(resets, 3);
+  assert.deepEqual(board.flash.slice(0, FIRMWARE.length), FIRMWARE);
+});
+
 test("sketch upload: another chip is left untouched, a bad write is reported", async () => {
   const mega = uno({ chip: [0x1e, 0x98, 0x01] });
   await assert.rejects(uploadSketch((b) => new FakeUno(mega, b)), /another chip \(1e9801\)/);

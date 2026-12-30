@@ -53,6 +53,7 @@ All notable changes to this project are documented in this file.
   RF command gap (replaces the scattered hard-coded 0.2 s / 0.05 s pauses)
 
 ### Fixed
+- Web version: "Upload sketch" failed on a real Uno R3 with "The Arduino stopped answering"
 - Both versions: Hold clicked just after a control change was refused by a magnet still in local mode
 - Desktop app: BUMP field values lagged further and further behind; the newest value is now used
 - Desktop app: a quick second click replaced the first command; commands are now queued,
