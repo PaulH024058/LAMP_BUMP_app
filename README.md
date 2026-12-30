@@ -266,12 +266,33 @@ These are the settings the app uses. No instrument uses flow control.
 * "Fixed" settings must be set the same way in the instrument
 * The TPG 362 has no RS-232 port. Its protocol setting must be the mnemonic one, not "Pfeiffer Vacuum protocol".
   On USB, Windows may need the FTDI virtual COM port driver
-* Cable: the cito needs a straight RS-232 cable. The MaxiGauge and the PR4000B need a crossed (null-modem) one
 * cito: these are its default settings. If it does not answer, compare with *Device → RS232* on the generator. Another
   page of its manual says no parity
 * PR4000B: baud rate and parity are set in its *Baud Rate and Parity* menu, and `IFACE` must be `RS232`. The app reads
   both the PR4000B-S (one channel, checked with its manual) and the PR4000B (two channels, from an open-source driver)
 * MaxiGauge: up to 19200 baud
+
+### RS-232 Cables: Parallel or Inverted (Pins 2 and 3)
+
+The 9-pin port of a computer or USB adapter **receives on pin 2 (RX)** and **sends on pin 3 (TX)**. Ground is pin 5.
+Each sending pin must reach the receiving pin of the other side.
+
+| Instrument | Its connector | Its pin 2 | Its pin 3 | Cable | Wiring, computer → instrument |
+| --- | --- | --- | --- | --- | --- |
+| 60 MHz Comet cito | 9-pin female | Sends (TX) | Receives (RX) | **Parallel** (straight) | 2 → 2, 3 → 3, 5 → 5 |
+| MaxiGauge TPG 256 A | 9-pin male | Receives (RX) | Sends (TX) | **Inverted** (null-modem) | 2 → 3, 3 → 2, 5 → 5 |
+| MKS PR4000B-S | 9-pin male | Receives (RX) | Sends (TX) | **Inverted** (null-modem) | 2 → 3, 3 → 2, 5 → 5 |
+| B3T magnet (IPS120-10) | **25-pin** female | Receives | Sends | **Standard 9-to-25-pin serial cable**, not null-modem | 2 → 3, 3 → 2, **5 → 7** |
+| 13.56 MHz generator | – | Not checked | Not checked | Keep the cable in use: it works | – |
+
+* B3T: on a 25-pin connector, pins 2 and 3 have the opposite meaning. The standard 9-to-25-pin cable (female 9-pin,
+  male 25-pin) already takes this into account. Do not add a null-modem adapter to it
+* PR4000B with two channels: not checked with its manual. Try the inverted cable first
+* The TPG 362 and the BUMP probe use USB: nothing to invert
+* To check an unknown instrument, measure the DC voltage between ground and pins 2 and 3, with the instrument on and
+  the cable unplugged. The pin at about -5 to -12 V is the one that sends
+
+Sources: the manuals of the cito (A.7.11.2), the MaxiGauge (8.1), the PR4000B-S (RS232 connector) and the IPS120-10 (RS232 connections).
 
 ---
 
